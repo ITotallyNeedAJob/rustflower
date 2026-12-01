@@ -301,9 +301,19 @@ impl Printer<'_> {
 
     fn collect_field_initializers(&mut self) {
         let mut initializers = HashMap::new();
+        let mut write_counts: HashMap<String, usize> = HashMap::new();
+        let constructor_count = self
+            .class
+            .methods
+            .iter()
+            .filter(|method| method.name == "<init>" && method.code.is_some())
+            .count();
         for method in self.class.methods.iter().filter(|method| {
             matches!(method.name.as_str(), "<init>" | "<clinit>") && method.code.is_some()
         }) {
+            if method.name == "<init>" && constructor_count != 1 {
+                continue;
+            }
             let code = method.code.as_ref().unwrap();
             let instructions = match jvm_ir::decode::decode(self.class, &code.bytes) {
                 Ok(instructions) => instructions,
@@ -313,7 +323,9 @@ impl Printer<'_> {
             let mut nodes = jvm_structure::structure(&steps, &[], code.bytes.len() as u16);
             fold_array_initializers(&mut nodes);
             collect_initializers(&nodes, &mut initializers);
+            count_initializer_writes(&nodes, &mut write_counts);
         }
+        initializers.retain(|name, _| write_counts.get(name).copied() == Some(1));
         self.field_initializers = initializers;
     }
 
@@ -936,7 +948,7 @@ impl Printer<'_> {
         if kind == 8 {
             return format!("{}::new", self.imports.simple(owner));
         }
-        if captures.len() == 1 && kind != 6 {
+        if captures.len() == 1 && kind != 6 && !name.starts_with("lambda$") {
             let receiver = self.expr(&captures[0], 15, false);
             return format!("{receiver}::{name}");
         }
@@ -1690,6 +1702,45 @@ fn collect_initializers(nodes: &[Node], out: &mut HashMap<String, Expr>) {
     }
 }
 
+
+fn count_initializer_writes(nodes: &[Node], counts: &mut HashMap<String, usize>) {
+    for node in nodes {
+        match node {
+            Node::Simple(statements) => {
+                for statement in statements {
+                    if let Stmt::Assign {
+                        target: AssignTarget::Field { name, receiver, .. },
+                        ..
+                    } = statement
+                    {
+                        if matches!(receiver.as_deref(), Some(Expr::Local(0)) | None) {
+                            *counts.entry(name.clone()).or_insert(0) += 1;
+                        }
+                    }
+                }
+            }
+            Node::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                count_initializer_writes(then_body, counts);
+                count_initializer_writes(else_body, counts);
+            }
+            Node::While { body, .. } | Node::ForEach { body, .. } => {
+                count_initializer_writes(body, counts)
+            }
+            Node::Switch { cases, default, .. } => {
+                for (_, body) in cases {
+                    count_initializer_writes(body, counts);
+                }
+                count_initializer_writes(default, counts);
+            }
+            _ => {}
+        }
+    }
+}
+
 fn remove_initializer_assignments(nodes: &mut Vec<Node>, initializers: &HashMap<String, Expr>) {
     for node in nodes.iter_mut() {
         match node {
@@ -1847,12 +1898,13 @@ fn fold_array_initializer_statements(statements: &mut Vec<Stmt>) {
                 start += 1;
                 continue;
             }
-            let Some(use_position) = (end..statements.len())
-                .find(|position| stmt_contains_expr(&statements[*position], &array))
-            else {
+            let use_position = end;
+            if use_position >= statements.len()
+                || count_expr_in_stmt(&statements[use_position], &array) != 1
+            {
                 start += 1;
                 continue;
-            };
+            }
             let initializer = Expr::ArrayInitializer {
                 ty,
                 values: entries.into_iter().map(|(_, value)| value).collect(),
@@ -1870,69 +1922,72 @@ fn fold_array_initializer_statements(statements: &mut Vec<Stmt>) {
     }
 }
 
-fn stmt_contains_expr(statement: &Stmt, needle: &Expr) -> bool {
+fn count_expr_in_stmt(statement: &Stmt, needle: &Expr) -> usize {
     match statement {
         Stmt::Expression(expression)
         | Stmt::Return(Some(expression))
         | Stmt::Throw(expression)
         | Stmt::MonitorEnter(expression)
-        | Stmt::MonitorExit(expression) => contains_expr(expression, needle),
+        | Stmt::MonitorExit(expression) => count_expr(expression, needle),
         Stmt::Assign { target, value } => {
-            contains_expr(value, needle)
-                || match target {
-                    AssignTarget::Array { .. } => false,
+            count_expr(value, needle)
+                + match target {
+                    AssignTarget::Array { .. } | AssignTarget::Local(_) => 0,
                     AssignTarget::Field { receiver, .. } => receiver
                         .as_deref()
-                        .is_some_and(|receiver| contains_expr(receiver, needle)),
-                    AssignTarget::Local(_) => false,
+                        .map_or(0, |receiver| count_expr(receiver, needle)),
                 }
         }
-        Stmt::Increment { .. } | Stmt::Return(None) | Stmt::Nop => false,
+        Stmt::Increment { .. } | Stmt::Return(None) | Stmt::Nop => 0,
     }
 }
 
-fn contains_expr(expression: &Expr, needle: &Expr) -> bool {
-    expression == needle
-        || match expression {
-            Expr::Const(_) | Expr::Local(_) | Expr::Raw(_) => false,
+fn count_expr(expression: &Expr, needle: &Expr) -> usize {
+    let matched = usize::from(expression == needle);
+    matched
+        + match expression {
+            Expr::Const(_) | Expr::Local(_) | Expr::Raw(_) => 0,
             Expr::Field { receiver, .. } => receiver
                 .as_deref()
-                .is_some_and(|receiver| contains_expr(receiver, needle)),
+                .map_or(0, |receiver| count_expr(receiver, needle)),
             Expr::ArrayLoad { array, index, .. } => {
-                contains_expr(array, needle) || contains_expr(index, needle)
+                count_expr(array, needle) + count_expr(index, needle)
             }
-            Expr::ArrayLength(array) => contains_expr(array, needle),
+            Expr::ArrayLength(array) => count_expr(array, needle),
             Expr::Bin(_, left, right) | Expr::Cmp { left, right, .. } => {
-                contains_expr(left, needle) || contains_expr(right, needle)
+                count_expr(left, needle) + count_expr(right, needle)
             }
             Expr::Truthy(inner) | Expr::Neg(inner) | Expr::BitNot(inner) => {
-                contains_expr(inner, needle)
+                count_expr(inner, needle)
             }
-            Expr::Cast { expr, .. } | Expr::InstanceOf { expr, .. } => contains_expr(expr, needle),
-            Expr::New { args, .. } => args.iter().any(|arg| contains_expr(arg, needle)),
+            Expr::Cast { expr, .. } | Expr::InstanceOf { expr, .. } => count_expr(expr, needle),
+            Expr::New { args, .. } => args.iter().map(|arg| count_expr(arg, needle)).sum(),
             Expr::NewArray { dimensions, .. } => dimensions
                 .iter()
-                .any(|dimension| contains_expr(dimension, needle)),
-            Expr::ArrayInitializer { values, .. } => {
-                values.iter().any(|value| contains_expr(value, needle))
-            }
+                .map(|dimension| count_expr(dimension, needle))
+                .sum(),
+            Expr::ArrayInitializer { values, .. } => values
+                .iter()
+                .map(|value| count_expr(value, needle))
+                .sum(),
             Expr::Invoke { receiver, args, .. } => {
                 receiver
                     .as_deref()
-                    .is_some_and(|receiver| contains_expr(receiver, needle))
-                    || args.iter().any(|arg| contains_expr(arg, needle))
+                    .map_or(0, |receiver| count_expr(receiver, needle))
+                    + args.iter().map(|arg| count_expr(arg, needle)).sum::<usize>()
             }
             Expr::Lambda { captures, .. } => captures
                 .iter()
-                .any(|capture| contains_expr(capture, needle)),
+                .map(|capture| count_expr(capture, needle))
+                .sum(),
             Expr::Ternary {
                 condition,
                 then,
                 otherwise,
             } => {
-                contains_expr(condition, needle)
-                    || contains_expr(then, needle)
-                    || contains_expr(otherwise, needle)
+                count_expr(condition, needle)
+                    + count_expr(then, needle)
+                    + count_expr(otherwise, needle)
             }
         }
 }
