@@ -2,9 +2,15 @@
 
 A Rust Java decompiler with a built-in **signature sanitizer**.
 
-Status: **in progress**. The descriptor/signature grammar, erasure checks, and
-signature analyzer are implemented and tested. Class file reading and
-decompilation passes are not implemented yet.
+Status: **in progress**. The class file reader, bytecode decoder, expression
+lowering, control-flow structuring, and Java printer are implemented, as are
+the descriptor/signature grammar, erasure checks, and signature analyzer.
+`rustflower decompile testapp/build/classes/java/main --out <dir>` produces
+source for the `testapp` corpus that recompiles with javac and behaves like the
+original classes. Known gaps: generic types are recovered conservatively (some
+casts stay raw/unchecked), compiler-generated iterator temporaries are kept as
+local variables, and `try`/`catch`/`finally` reconstruction and the clean CLI
+policy are still to come.
 
 `testapp/` is a Gradle 9 / Java 21 project whose classes are rich in generic
 metadata. Its `poison` task writes deliberately corrupted copies into

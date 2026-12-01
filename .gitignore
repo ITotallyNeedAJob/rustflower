@@ -5,3 +5,7 @@
 !testapp/gradle/wrapper/gradle-wrapper.jar
 testapp/.gradle/
 testapp/build/
+
+# Agent scratch (Freebuff)
+.cloud-attachments/
+.freebuff/

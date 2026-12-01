@@ -104,6 +104,8 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "jvm-codec",
+ "jvm-descriptor",
  "jvm-print",
  "poison",
 ]
@@ -181,6 +183,9 @@ dependencies = [
 name = "jvm-print"
 version = "0.1.0"
 dependencies = [
+ "jvm-codec",
+ "jvm-descriptor",
+ "jvm-ir",
  "jvm-structure",
  "thiserror",
 ]

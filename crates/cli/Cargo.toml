@@ -18,3 +18,5 @@ anyhow.workspace = true
 clap.workspace = true
 poison.workspace = true
 jvm-print.workspace = true
+jvm-codec.workspace = true
+jvm-descriptor.workspace = true
