@@ -35,3 +35,15 @@ passes are implemented yet.
 ```powershell
 cargo build --workspace
 ```
+
+## License
+
+Apache License 2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
+
+## Contributing
+
+Contributions are welcome. Please keep changes focused on one crate or pass,
+and add a regression test (or a corpus sample) for any behavior change.
+
+Note that the obfuscator reconstructions referenced in [REFERENCE.md](REFERENCE.md)
+are local test generators only. Do not commit their code or any derived code.

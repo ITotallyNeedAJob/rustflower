@@ -1,0 +1,10 @@
+rustflower
+Copyright 2026 rustflower contributors
+
+This project is licensed under the Apache License, Version 2.0. See LICENSE.
+
+rustflower is a clean-room Rust implementation. It was designed with
+reference to Vineflower (https://github.com/Vineflower/vineflower), which is
+also licensed under the Apache License, Version 2.0. No Vineflower source code
+is distributed in this repository. If Vineflower code is ever adapted into
+this project, its copyright and attribution notices will be retained here.
