@@ -792,11 +792,16 @@ fn foreach_parts(condition: &Expr, body: &[Node], locals: &[LocalInfo]) -> Optio
             target: AssignTarget::Local(index),
             value,
         }) => {
-            let descriptor = locals
+            let mut descriptors = locals
                 .iter()
-                .find(|variable| variable.index == *index)
-                .map(|variable| variable.descriptor.as_str())?;
-            let value = strip_foreach_value_wrappers(value, descriptor)?;
+                .filter(|variable| variable.index == *index)
+                .map(|variable| variable.descriptor.as_str())
+                .collect::<Vec<_>>();
+            descriptors.sort_unstable();
+            descriptors.dedup();
+            let value = descriptors
+                .iter()
+                .find_map(|descriptor| strip_foreach_value_wrappers(value, descriptor))?;
             match invocation_receiver(value, "next") {
                 Some(Expr::Local(next_iterator)) if *next_iterator == iterator => *index,
                 _ => return None,
@@ -1079,11 +1084,27 @@ fn iterator_used_after(nodes: &[Node], index: usize, iterator: u16) -> bool {
         if node_uses_local(node, iterator) {
             return true;
         }
-        if node_assigns_local(node, iterator) {
+        if node_overwrites_local(node, iterator) {
             return false;
         }
     }
     false
+}
+
+
+fn node_overwrites_local(node: &Node, slot: u16) -> bool {
+    match node {
+        Node::Simple(statements) => statements.iter().any(|statement| {
+            matches!(
+                statement,
+                Stmt::Assign {
+                    target: AssignTarget::Local(index),
+                    ..
+                } if *index == slot
+            )
+        }),
+        _ => false,
+    }
 }
 
 fn nodes_assign_local(nodes: &[Node], slot: u16) -> bool {

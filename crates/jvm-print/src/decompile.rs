@@ -70,7 +70,10 @@ fn print_class_with(
             .unwrap_or("Class")
             .to_string(),
         locals: HashMap::new(),
+        local_variants: HashMap::new(),
+        local_variant_cursor: HashMap::new(),
         declared: HashSet::new(),
+        ever_declared: HashSet::new(),
         instance: class.access & 0x0008 == 0,
         field_initializers: HashMap::new(),
         type_variables: class_type_variables(class),
@@ -241,7 +244,10 @@ struct Printer<'a> {
     package: String,
     simple_name: String,
     locals: HashMap<u16, LocalInfo>,
+    local_variants: HashMap<u16, Vec<LocalInfo>>,
+    local_variant_cursor: HashMap<u16, usize>,
     declared: HashSet<u16>,
+    ever_declared: HashSet<u16>,
     instance: bool,
     field_initializers: HashMap<String, Expr>,
     type_variables: HashSet<String>,
@@ -370,6 +376,7 @@ impl Printer<'_> {
                 .map(|variable| variable.name.clone())
                 .unwrap_or_else(|| format!("arg{index}"));
             self.declared.insert(slot);
+            self.ever_declared.insert(slot);
             names.push(name);
             slot += *width;
         }
@@ -397,7 +404,10 @@ impl Printer<'_> {
 
     fn print_method(&mut self, method: &MethodInfo, indent: usize) -> String {
         self.declared.clear();
+        self.ever_declared.clear();
         self.locals.clear();
+        self.local_variants.clear();
+        self.local_variant_cursor.clear();
         self.instance = method.access & 0x0008 == 0;
         self.method_type_variables = method
             .signature
@@ -496,6 +506,15 @@ impl Printer<'_> {
             })
             .collect();
         for variable in local_infos.clone() {
+            self.local_variants
+                .entry(variable.index)
+                .or_insert_with(Vec::new)
+                .push(variable);
+        }
+        for variants in self.local_variants.values_mut() {
+            variants.sort_by_key(|variable| variable.start_pc);
+        }
+        for variable in local_infos.clone() {
             self.locals.entry(variable.index).or_insert(variable);
         }
         self.declared.insert(0);
@@ -567,12 +586,12 @@ impl Printer<'_> {
                         "{}if ({condition_text}) {{\n",
                         INDENT.repeat(indent)
                     ));
-                    self.print_nodes(then_body, out, indent + 1);
+                    self.print_scoped_nodes(then_body, out, indent + 1);
                     if else_body.is_empty() {
                         out.push_str(&format!("{}}}\n", INDENT.repeat(indent)));
                     } else {
                         out.push_str(&format!("{}}} else {{\n", INDENT.repeat(indent)));
-                        self.print_nodes(else_body, out, indent + 1);
+                        self.print_scoped_nodes(else_body, out, indent + 1);
                         out.push_str(&format!("{}}}\n", INDENT.repeat(indent)));
                     }
                 }
@@ -582,7 +601,7 @@ impl Printer<'_> {
                         "{}while ({condition_text}) {{\n",
                         INDENT.repeat(indent)
                     ));
-                    self.print_nodes(body, out, indent + 1);
+                    self.print_scoped_nodes(body, out, indent + 1);
                     out.push_str(&format!("{}}}\n", INDENT.repeat(indent)));
                 }
                 Node::ForEach {
@@ -590,6 +609,7 @@ impl Printer<'_> {
                     iterable,
                     body,
                 } => {
+                    self.prepare_local_declaration(*variable);
                     let ty = self.local_type(*variable);
                     let iterable_text = self.expr(iterable, 0, false);
                     self.declared.insert(*variable);
@@ -599,7 +619,7 @@ impl Printer<'_> {
                         ty,
                         self.local_name(*variable)
                     ));
-                    self.print_nodes(body, out, indent + 1);
+                    self.print_scoped_nodes(body, out, indent + 1);
                     out.push_str(&format!("{}}}\n", INDENT.repeat(indent)));
                 }
                 Node::TryCatch {
@@ -608,7 +628,7 @@ impl Printer<'_> {
                     finally_body,
                 } => {
                     out.push_str(&format!("{}try {{\n", INDENT.repeat(indent)));
-                    self.print_nodes(body, out, indent + 1);
+                    self.print_scoped_nodes(body, out, indent + 1);
                     for catch in catches {
                         let ty = catch
                             .catch_type
@@ -622,11 +642,11 @@ impl Printer<'_> {
                             ty,
                             self.local_name(catch.variable)
                         ));
-                        self.print_nodes(&catch.body, out, indent + 1);
+                        self.print_scoped_nodes(&catch.body, out, indent + 1);
                     }
                     if !finally_body.is_empty() {
                         out.push_str(&format!("{}}} finally {{\n", INDENT.repeat(indent)));
-                        self.print_nodes(finally_body, out, indent + 1);
+                        self.print_scoped_nodes(finally_body, out, indent + 1);
                     }
                     out.push_str(&format!("{}}}\n", INDENT.repeat(indent)));
                 }
@@ -659,6 +679,13 @@ impl Printer<'_> {
         }
     }
 
+
+    fn print_scoped_nodes(&mut self, nodes: &[Node], out: &mut String, indent: usize) {
+        let outer_declared = self.declared.clone();
+        self.print_nodes(nodes, out, indent);
+        self.declared = outer_declared;
+    }
+
     fn print_statement(&mut self, statement: &Stmt, out: &mut String, indent: usize) {
         let padding = INDENT.repeat(indent);
         match statement {
@@ -673,6 +700,7 @@ impl Printer<'_> {
                         return;
                     }
                     if !self.declared.contains(slot) {
+                        self.prepare_local_declaration(*slot);
                         self.infer_local(*slot, value);
                     }
                     let name = self.local_name(*slot);
@@ -681,9 +709,7 @@ impl Printer<'_> {
                         let mut value = value.clone();
                         if let Expr::Cast { expr, ty: cast_ty } = &value {
                             let rendered = render_signature(cast_ty, &mut self.imports);
-                            if rendered == ty {
-                                value = (**expr).clone();
-                            } else if raw_type(&rendered) == raw_type(&ty)
+                            if raw_type(&rendered) == raw_type(&ty)
                                 || self.is_type_variable(&raw_type(&ty))
                             {
                                 // Keep the check where javac inserted it, but
@@ -799,6 +825,29 @@ impl Printer<'_> {
 
     fn is_type_variable(&self, name: &str) -> bool {
         self.type_variables.contains(name) || self.method_type_variables.contains(name)
+    }
+
+
+    fn prepare_local_declaration(&mut self, slot: u16) {
+        if self.ever_declared.contains(&slot) {
+            let next = self
+                .local_variant_cursor
+                .get(&slot)
+                .copied()
+                .unwrap_or(0)
+                + 1;
+            if let Some(variable) = self
+                .local_variants
+                .get(&slot)
+                .and_then(|variants| variants.get(next))
+                .cloned()
+            {
+                self.local_variant_cursor.insert(slot, next);
+                self.locals.insert(slot, variable);
+            }
+        } else {
+            self.ever_declared.insert(slot);
+        }
     }
 
     /// Compiler-generated locals (iterators, loop temporaries) have no
