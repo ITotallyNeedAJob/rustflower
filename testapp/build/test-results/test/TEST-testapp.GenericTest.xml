@@ -1,9 +1,0 @@
-<?xml version="1.0" encoding="UTF-8"?>
-<testsuite name="testapp.GenericTest" tests="3" skipped="0" failures="0" errors="0" timestamp="2026-12-01T10:34:28.067Z" hostname="ADMINISTRATOR" time="0.028">
-  <properties/>
-  <testcase name="recordComponentsRoundTrip()" classname="testapp.GenericTest" time="0.024"/>
-  <testcase name="nestedGenericSignatureSurvivesCompilation()" classname="testapp.GenericTest" time="0.001"/>
-  <testcase name="innerClassSignatureRoundTrips()" classname="testapp.GenericTest" time="0.001"/>
-  <system-out><![CDATA[]]></system-out>
-  <system-err><![CDATA[]]></system-err>
-</testsuite>

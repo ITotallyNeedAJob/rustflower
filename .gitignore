@@ -2,3 +2,6 @@
 /reference/vineflower/
 *.class
 *.jar
+!testapp/gradle/wrapper/gradle-wrapper.jar
+testapp/.gradle/
+testapp/build/
