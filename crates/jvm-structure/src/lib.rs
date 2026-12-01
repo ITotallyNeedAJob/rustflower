@@ -176,6 +176,32 @@ impl<'a> Context<'a> {
                 let target = step.insn.target.unwrap_or(next_pc);
 
                 if target > pc {
+                    // A forward edge out of the region currently being structured is
+                    // a break-like escape, not a nested if. Treating it as a normal
+                    // branch makes the recursive interval builder re-read the outer
+                    // loop backedge and can duplicate the remaining CFG exponentially.
+                    if target >= end {
+                        nodes.push(Node::Break);
+                        pc = next_pc;
+                        continue;
+                    }
+                    // Loop-exit shape: the fall-through path is an unconditional
+                    // jump out of this region, while the conditional branch target
+                    // is the loop/continuation path.
+                    if let Some(fallthrough) = self.step(next_pc) {
+                        let fallthrough_end = fallthrough
+                            .insn
+                            .offset
+                            .saturating_add(fallthrough.insn.size as u16);
+                        if fallthrough_end <= target
+                            && is_goto(effective_op(fallthrough))
+                            && fallthrough.insn.target.unwrap_or(fallthrough_end) >= end
+                        {
+                            nodes.push(make_if(condition.clone(), vec![Node::Break], Vec::new()));
+                            pc = target;
+                            continue;
+                        }
+                    }
                     let trailing_goto = self
                         .last_before(target)
                         .filter(|last| last.insn.offset >= next_pc && is_goto(effective_op(last)))
@@ -652,7 +678,8 @@ fn simple_try_finally(
             }),
             _ => None,
         });
-        if let (Some(Node::Simple(statements)), Some(return_value)) = (body.last_mut(), return_value)
+        if let (Some(Node::Simple(statements)), Some(return_value)) =
+            (body.last_mut(), return_value)
         {
             if let Some(statement) = statements.last_mut() {
                 *statement = Stmt::Return(Some(return_value));
@@ -1091,7 +1118,6 @@ fn iterator_used_after(nodes: &[Node], index: usize, iterator: u16) -> bool {
     false
 }
 
-
 fn node_overwrites_local(node: &Node, slot: u16) -> bool {
     match node {
         Node::Simple(statements) => statements.iter().any(|statement| {
@@ -1142,12 +1168,8 @@ fn node_assigns_local(node: &Node, slot: u16) -> bool {
                     .any(|catch| nodes_assign_local(&catch.body, slot))
                 || nodes_assign_local(finally_body, slot)
         }
-        Node::Switch {
-            cases, default, ..
-        } => {
-            cases
-                .iter()
-                .any(|(_, body)| nodes_assign_local(body, slot))
+        Node::Switch { cases, default, .. } => {
+            cases.iter().any(|(_, body)| nodes_assign_local(body, slot))
                 || nodes_assign_local(default, slot)
         }
         Node::Break | Node::Continue => false,
@@ -1254,6 +1276,9 @@ fn expr_uses_local(expression: &Expr, slot: u16) -> bool {
         Expr::NewArray { dimensions, .. } => dimensions
             .iter()
             .any(|dimension| expr_uses_local(dimension, slot)),
+        Expr::ArrayInitializer { values, .. } => {
+            values.iter().any(|value| expr_uses_local(value, slot))
+        }
         Expr::Invoke { receiver, args, .. } => {
             receiver
                 .as_deref()

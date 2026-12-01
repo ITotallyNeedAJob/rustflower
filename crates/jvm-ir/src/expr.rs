@@ -94,6 +94,10 @@ pub enum Expr {
         ty: String,
         dimensions: Vec<Expr>,
     },
+    ArrayInitializer {
+        ty: String,
+        values: Vec<Expr>,
+    },
     Invoke {
         owner: String,
         name: String,
@@ -106,6 +110,7 @@ pub enum Expr {
         owner: String,
         name: String,
         desc: String,
+        kind: u8,
         captures: Vec<Expr>,
     },
     Ternary {

@@ -264,7 +264,7 @@ fn lambda_expression(class: &ClassFile, bootstrap_index: u16, captures: Vec<Expr
     else {
         return None;
     };
-    if *kind != 6 {
+    if !(5..=9).contains(kind) {
         return None;
     }
     let (owner, name, desc) = class.constant_pool.member_ref(*reference).ok()?;
@@ -272,6 +272,7 @@ fn lambda_expression(class: &ClassFile, bootstrap_index: u16, captures: Vec<Expr
         owner,
         name,
         desc,
+        kind: *kind,
         captures,
     })
 }

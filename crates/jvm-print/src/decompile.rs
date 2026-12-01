@@ -300,26 +300,21 @@ impl Printer<'_> {
     }
 
     fn collect_field_initializers(&mut self) {
-        let Some(constructor) = self
-            .class
-            .methods
-            .iter()
-            .find(|method| method.name == "<init>" && method.code.is_some())
-        else {
-            return;
-        };
-        let code = constructor.code.as_ref().unwrap();
-        let instructions = match jvm_ir::decode::decode(self.class, &code.bytes) {
-            Ok(instructions) => instructions,
-            Err(_) => return,
-        };
-        let steps = jvm_ir::lower::lower(self.class, constructor, &instructions);
-        let mut nodes = jvm_structure::structure(&steps, &[], code.bytes.len() as u16);
         let mut initializers = HashMap::new();
-        collect_initializers(&nodes, &mut initializers);
+        for method in self.class.methods.iter().filter(|method| {
+            matches!(method.name.as_str(), "<init>" | "<clinit>") && method.code.is_some()
+        }) {
+            let code = method.code.as_ref().unwrap();
+            let instructions = match jvm_ir::decode::decode(self.class, &code.bytes) {
+                Ok(instructions) => instructions,
+                Err(_) => continue,
+            };
+            let steps = jvm_ir::lower::lower(self.class, method, &instructions);
+            let mut nodes = jvm_structure::structure(&steps, &[], code.bytes.len() as u16);
+            fold_array_initializers(&mut nodes);
+            collect_initializers(&nodes, &mut initializers);
+        }
         self.field_initializers = initializers;
-        // Do not keep nested-class constructors from polluting the outer class.
-        let _ = &mut nodes;
     }
 
     /// javac's implicit constructor is indistinguishable from an explicitly
@@ -353,6 +348,7 @@ impl Printer<'_> {
         let steps = jvm_ir::lower::lower(self.class, method, &instructions);
         let mut nodes = jvm_structure::structure(&steps, &[], code.bytes.len() as u16);
         remove_initializer_assignments(&mut nodes, &self.field_initializers);
+        fold_array_initializers(&mut nodes);
         strip_trailing_return(&mut nodes);
         nodes.is_empty()
     }
@@ -424,6 +420,53 @@ impl Printer<'_> {
 
         let mut out = String::new();
         out.push_str(&INDENT.repeat(indent));
+        if method.name == "<clinit>" {
+            out.push_str("static {\n");
+            if let Some(code) = &method.code {
+                let local_infos: Vec<LocalInfo> = code
+                    .local_variables
+                    .iter()
+                    .filter(|variable| variable.name != "this")
+                    .map(|variable| LocalInfo {
+                        index: variable.index,
+                        name: variable.name.clone(),
+                        descriptor: variable.descriptor.clone(),
+                        signature: variable.signature.clone(),
+                        start_pc: variable.start_pc,
+                        length: variable.length,
+                    })
+                    .collect();
+                let instructions =
+                    jvm_ir::decode::decode(self.class, &code.bytes).unwrap_or_default();
+                let steps = jvm_ir::lower::lower(self.class, method, &instructions);
+                let exception_ranges = code
+                    .exception_table
+                    .iter()
+                    .map(|handler| ExceptionRange {
+                        start_pc: handler.start_pc,
+                        end_pc: handler.end_pc,
+                        handler_pc: handler.handler_pc,
+                        catch_type: handler.catch_type.clone(),
+                    })
+                    .collect::<Vec<_>>();
+                let mut nodes = jvm_structure::structure_with_exceptions(
+                    &steps,
+                    &local_infos,
+                    code.bytes.len() as u16,
+                    &exception_ranges,
+                );
+                fold_array_initializers(&mut nodes);
+                remove_initializer_assignments(&mut nodes, &self.field_initializers);
+                strip_trailing_return(&mut nodes);
+                if nodes.is_empty() {
+                    return String::new();
+                }
+                self.print_nodes(&nodes, &mut out, indent + 1);
+            }
+            out.push_str(&INDENT.repeat(indent));
+            out.push_str("}\n");
+            return out;
+        }
         out.push_str(&method_modifiers(method.access));
         let method_name = if method.name == "<init>" {
             self.simple_name.clone()
@@ -542,6 +585,7 @@ impl Printer<'_> {
             code.bytes.len() as u16,
             &exception_ranges,
         );
+        fold_array_initializers(&mut nodes);
         if method.name == "<init>" {
             remove_initializer_assignments(&mut nodes, &self.field_initializers);
         }
@@ -683,7 +727,6 @@ impl Printer<'_> {
         }
     }
 
-
     fn print_scoped_nodes(&mut self, nodes: &[Node], out: &mut String, indent: usize) {
         let outer_declared = self.declared.clone();
         self.print_nodes(nodes, out, indent);
@@ -713,9 +756,18 @@ impl Printer<'_> {
                         let mut value = value.clone();
                         if let Expr::Cast { expr, ty: cast_ty } = &value {
                             let rendered = render_signature(cast_ty, &mut self.imports);
-                            if !matches!(ty.as_str(), "boolean" | "byte" | "char" | "short" | "int" | "long" | "float" | "double")
-                                && (raw_type(&rendered) == raw_type(&ty)
-                                    || self.is_type_variable(&raw_type(&ty)))
+                            if !matches!(
+                                ty.as_str(),
+                                "boolean"
+                                    | "byte"
+                                    | "char"
+                                    | "short"
+                                    | "int"
+                                    | "long"
+                                    | "float"
+                                    | "double"
+                            ) && (raw_type(&rendered) == raw_type(&ty)
+                                || self.is_type_variable(&raw_type(&ty)))
                             {
                                 // Keep the check where javac inserted it, but
                                 // narrow it to the declared type: erasing a
@@ -765,7 +817,8 @@ impl Printer<'_> {
                         format!("{}.", self.imports.simple(owner.as_str()))
                     } else {
                         match receiver.as_deref() {
-                            Some(Expr::Local(0)) | None => "this.".to_string(),
+                            Some(Expr::Local(0)) if self.instance => "this.".to_string(),
+                            None => "this.".to_string(),
                             Some(receiver) => format!("{}.", self.expr(receiver, 15, false)),
                         }
                     };
@@ -832,15 +885,9 @@ impl Printer<'_> {
         self.type_variables.contains(name) || self.method_type_variables.contains(name)
     }
 
-
     fn prepare_local_declaration(&mut self, slot: u16) {
         if self.ever_declared.contains(&slot) {
-            let next = self
-                .local_variant_cursor
-                .get(&slot)
-                .copied()
-                .unwrap_or(0)
-                + 1;
+            let next = self.local_variant_cursor.get(&slot).copied().unwrap_or(0) + 1;
             if let Some(variable) = self
                 .local_variants
                 .get(&slot)
@@ -877,8 +924,30 @@ impl Printer<'_> {
         );
     }
 
-    fn lambda(&mut self, owner: &str, name: &str, desc: &str, captures: &[Expr]) -> String {
+    fn lambda(
+        &mut self,
+        owner: &str,
+        name: &str,
+        desc: &str,
+        kind: u8,
+        captures: &[Expr],
+    ) -> String {
         let unsupported = || format!("<lambda {name}>");
+        if kind == 8 {
+            return format!("{}::new", self.imports.simple(owner));
+        }
+        if captures.len() == 1 && kind != 6 {
+            let receiver = self.expr(&captures[0], 15, false);
+            return format!("{receiver}::{name}");
+        }
+        if captures.is_empty() && matches!(kind, 5 | 6 | 9) {
+            if kind != 6 || !name.starts_with("lambda$") {
+                return format!("{}::{name}", self.imports.simple(owner));
+            }
+        }
+        if !matches!(kind, 5 | 6 | 7 | 9) {
+            return unsupported();
+        }
         if self.lambda_depth >= 8 || owner != self.class.this_class {
             return unsupported();
         }
@@ -891,7 +960,8 @@ impl Printer<'_> {
         else {
             return unsupported();
         };
-        if method.access & 0x0008 == 0 {
+        let implementation_is_instance = method.access & 0x0008 == 0;
+        if implementation_is_instance && captures.is_empty() {
             return unsupported();
         }
         let Some(code) = &method.code else {
@@ -903,39 +973,68 @@ impl Printer<'_> {
         };
         let steps = jvm_ir::lower::lower(self.class, &method, &instructions);
         let nodes = jvm_structure::structure(&steps, &[], code.bytes.len() as u16);
-        let Some(body) = direct_boolean_lambda(self.class, &instructions)
+        let Some((bodies, statement_body)) = direct_boolean_lambda(self.class, &instructions)
             .or_else(|| lambda_body_expression(&nodes))
+            .map(|body| (vec![body], false))
+            .or_else(|| lambda_body_statements(&nodes).map(|bodies| (bodies, true)))
         else {
             return unsupported();
         };
 
         let widths = descriptor_widths(&method.descriptor);
-        if widths.len() < captures.len() {
-            return unsupported();
-        }
+        let mut capture_index = 0usize;
         let mut substitutions = HashMap::new();
         let mut parameter_names = Vec::new();
         let mut slot = 0u16;
-        for (index, width) in widths.iter().enumerate() {
-            if index < captures.len() {
-                substitutions.insert(slot, captures[index].clone());
+        if implementation_is_instance {
+            substitutions.insert(0, captures[0].clone());
+            capture_index = 1;
+            slot = 1;
+        }
+        if widths.len() < captures.len().saturating_sub(capture_index) {
+            return unsupported();
+        }
+        for width in widths.iter() {
+            if capture_index < captures.len() {
+                substitutions.insert(slot, captures[capture_index].clone());
+                capture_index += 1;
             } else {
+                let lambda_index = parameter_names.len();
                 let name = code
                     .local_variables
                     .iter()
                     .find(|variable| variable.index == slot && variable.start_pc == 0)
                     .map(|variable| variable.name.clone())
-                    .unwrap_or_else(|| format!("arg{}", index - captures.len()));
+                    .unwrap_or_else(|| format!("arg{lambda_index}"));
                 substitutions.insert(slot, Expr::Raw(name.clone()));
                 parameter_names.push(name);
             }
             slot += *width;
         }
 
-        let body = substitute_locals(&body, &substitutions);
         self.lambda_depth += 1;
-        let body_text = self.expr(&body, 0, false);
+        let rendered_bodies = bodies
+            .iter()
+            .map(|body| substitute_locals(body, &substitutions))
+            .map(|body| self.expr(&body, 0, false))
+            .collect::<Vec<_>>();
         self.lambda_depth -= 1;
+        let body_text = if statement_body {
+            if rendered_bodies.is_empty() {
+                "{ }".to_string()
+            } else {
+                format!(
+                    "{{ {}; }}",
+                    rendered_bodies
+                        .iter()
+                        .map(|body| format!("{body};"))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                )
+            }
+        } else {
+            rendered_bodies.into_iter().next().unwrap_or_default()
+        };
         let parameters = match parameter_names.len() {
             0 => "()".to_string(),
             1 => parameter_names[0].clone(),
@@ -959,7 +1058,8 @@ impl Printer<'_> {
                     format!("{}.", self.imports.simple(owner.as_str()))
                 } else {
                     match receiver.as_deref() {
-                        Some(Expr::Local(0)) | None => "this.".to_string(),
+                        Some(Expr::Local(0)) if self.instance => "this.".to_string(),
+                        None => "this.".to_string(),
                         Some(receiver) => format!("{}.", self.expr(receiver, 15, false)),
                     }
                 };
@@ -1047,6 +1147,17 @@ impl Printer<'_> {
                 let arguments = self.expressions(args);
                 (15, format!("new {rendered}{generic}({arguments})"))
             }
+            Expr::ArrayInitializer { ty, values } => {
+                let element = if ty.starts_with('[') {
+                    render_descriptor(ty, &mut self.imports)
+                } else if ty.contains('/') {
+                    self.imports.simple(ty.as_str())
+                } else {
+                    ty.clone()
+                };
+                let values = self.expressions(values);
+                (15, format!("new {element}[]{{{values}}}"))
+            }
             Expr::NewArray { ty, dimensions } => {
                 let element = if ty.starts_with('[') {
                     render_descriptor(ty, &mut self.imports)
@@ -1121,7 +1232,8 @@ impl Printer<'_> {
                     self.imports.simple(owner.as_str())
                 } else {
                     match receiver.as_deref() {
-                        Some(Expr::Local(0)) | None => String::new(),
+                        Some(Expr::Local(0)) if self.instance => String::new(),
+                        None => String::new(),
                         Some(receiver) => self.expr(receiver, 15, false),
                     }
                 };
@@ -1146,8 +1258,9 @@ impl Printer<'_> {
                 owner,
                 name,
                 desc,
+                kind,
                 captures,
-            } => (1, self.lambda(owner, name, desc, captures)),
+            } => (1, self.lambda(owner, name, desc, *kind, captures)),
             Expr::Raw(text) => (15, text.clone()),
         };
 
@@ -1294,6 +1407,26 @@ fn boolean_expression(condition: Expr, then: Expr, otherwise: Expr) -> Expr {
     }
 }
 
+fn lambda_body_statements(nodes: &[Node]) -> Option<Vec<Expr>> {
+    let nodes = nodes
+        .iter()
+        .filter(|node| !matches!(node, Node::Simple(statements) if statements.is_empty()))
+        .collect::<Vec<_>>();
+    let [Node::Simple(statements)] = nodes.as_slice() else {
+        return None;
+    };
+    let mut expressions = Vec::new();
+    for (position, statement) in statements.iter().enumerate() {
+        match statement {
+            Stmt::Expression(expression) => expressions.push(expression.clone()),
+            Stmt::Nop => {}
+            Stmt::Return(None) if position + 1 == statements.len() => {}
+            _ => return None,
+        }
+    }
+    Some(expressions)
+}
+
 fn lambda_body_expression(nodes: &[Node]) -> Option<Expr> {
     let nodes = nodes
         .iter()
@@ -1391,6 +1524,10 @@ fn substitute_locals(expression: &Expr, substitutions: &HashMap<u16, Expr>) -> E
             ty: ty.clone(),
             dimensions: dimensions.iter().map(sub).collect(),
         },
+        Expr::ArrayInitializer { ty, values } => Expr::ArrayInitializer {
+            ty: ty.clone(),
+            values: values.iter().map(sub).collect(),
+        },
         Expr::Invoke {
             owner,
             name,
@@ -1410,11 +1547,13 @@ fn substitute_locals(expression: &Expr, substitutions: &HashMap<u16, Expr>) -> E
             owner,
             name,
             desc,
+            kind,
             captures,
         } => Expr::Lambda {
             owner: owner.clone(),
             name: name.clone(),
             desc: desc.clone(),
+            kind: *kind,
             captures: captures.iter().map(sub).collect(),
         },
         Expr::Ternary {
@@ -1446,6 +1585,9 @@ fn descriptor_of(expression: &Expr, locals: &HashMap<u16, LocalInfo>) -> Option<
         Expr::New { ty, .. } => format!("L{ty};"),
         Expr::NewArray { ty, dimensions } => {
             format!("{}{}", "[".repeat(dimensions.len()), type_to_descriptor(ty))
+        }
+        Expr::ArrayInitializer { ty, .. } => {
+            format!("[{}", type_to_descriptor(ty))
         }
         Expr::InstanceOf { .. } | Expr::Cmp { .. } => "Z".to_string(),
         Expr::Bin(_, left, _) => descriptor_of(left, locals)?,
@@ -1501,6 +1643,7 @@ fn escape(value: &str) -> String {
             '\t' => out.push_str("\\t"),
             '"' => out.push_str("\\\""),
             '\\' => out.push_str("\\\\"),
+            c if c.is_control() => out.push_str(&format!("\\u{:04x}", c as u32)),
             other => out.push(other),
         }
     }
@@ -1611,6 +1754,265 @@ fn raw_type(ty: &str) -> String {
         .trim_end_matches("[]")
         .trim()
         .to_string()
+}
+
+fn fold_array_initializers(nodes: &mut Vec<Node>) {
+    for node in nodes {
+        match node {
+            Node::Simple(statements) => fold_array_initializer_statements(statements),
+            Node::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                fold_array_initializers(then_body);
+                fold_array_initializers(else_body);
+            }
+            Node::While { body, .. } | Node::ForEach { body, .. } => {
+                fold_array_initializers(body);
+            }
+            Node::TryCatch {
+                body,
+                catches,
+                finally_body,
+            } => {
+                fold_array_initializers(body);
+                for catch in catches {
+                    fold_array_initializers(&mut catch.body);
+                }
+                fold_array_initializers(finally_body);
+            }
+            Node::Switch { cases, default, .. } => {
+                for (_, body) in cases {
+                    fold_array_initializers(body);
+                }
+                fold_array_initializers(default);
+            }
+            Node::Break | Node::Continue => {}
+        }
+    }
+}
+
+fn array_store_parts(statement: &Stmt) -> Option<(Expr, i32, Expr)> {
+    let Stmt::Assign {
+        target: AssignTarget::Array { array, index, .. },
+        value,
+    } = statement
+    else {
+        return None;
+    };
+    let Expr::Const(IConst::Int(index)) = index.as_ref() else {
+        return None;
+    };
+    Some(((**array).clone(), *index, value.clone()))
+}
+
+fn fold_array_initializer_statements(statements: &mut Vec<Stmt>) {
+    loop {
+        let mut changed = false;
+        let mut start = 0;
+        while start < statements.len() {
+            let Some((array, first_index, first_value)) = array_store_parts(&statements[start])
+            else {
+                start += 1;
+                continue;
+            };
+            let Expr::NewArray { ty, dimensions } = &array else {
+                start += 1;
+                continue;
+            };
+            let expected_len = match dimensions.first() {
+                Some(Expr::Const(IConst::Int(length))) if *length >= 0 => Some(*length as usize),
+                _ => None,
+            };
+            let ty = ty.clone();
+            let mut entries = vec![(first_index, first_value)];
+            let mut end = start + 1;
+            while end < statements.len() {
+                let Some((next_array, index, value)) = array_store_parts(&statements[end]) else {
+                    break;
+                };
+                if next_array != array {
+                    break;
+                }
+                entries.push((index, value));
+                end += 1;
+            }
+            entries.sort_by_key(|(index, _)| *index);
+            let contiguous = entries
+                .iter()
+                .enumerate()
+                .all(|(expected, (index, _))| *index == expected as i32);
+            if !contiguous || expected_len.is_some_and(|expected| entries.len() != expected) {
+                start += 1;
+                continue;
+            }
+            let Some(use_position) = (end..statements.len())
+                .find(|position| stmt_contains_expr(&statements[*position], &array))
+            else {
+                start += 1;
+                continue;
+            };
+            let initializer = Expr::ArrayInitializer {
+                ty,
+                values: entries.into_iter().map(|(_, value)| value).collect(),
+            };
+            if replace_expr_in_stmt(&mut statements[use_position], &array, &initializer) {
+                statements.drain(start..end);
+                changed = true;
+            } else {
+                start += 1;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+}
+
+fn stmt_contains_expr(statement: &Stmt, needle: &Expr) -> bool {
+    match statement {
+        Stmt::Expression(expression)
+        | Stmt::Return(Some(expression))
+        | Stmt::Throw(expression)
+        | Stmt::MonitorEnter(expression)
+        | Stmt::MonitorExit(expression) => contains_expr(expression, needle),
+        Stmt::Assign { target, value } => {
+            contains_expr(value, needle)
+                || match target {
+                    AssignTarget::Array { .. } => false,
+                    AssignTarget::Field { receiver, .. } => receiver
+                        .as_deref()
+                        .is_some_and(|receiver| contains_expr(receiver, needle)),
+                    AssignTarget::Local(_) => false,
+                }
+        }
+        Stmt::Increment { .. } | Stmt::Return(None) | Stmt::Nop => false,
+    }
+}
+
+fn contains_expr(expression: &Expr, needle: &Expr) -> bool {
+    expression == needle
+        || match expression {
+            Expr::Const(_) | Expr::Local(_) | Expr::Raw(_) => false,
+            Expr::Field { receiver, .. } => receiver
+                .as_deref()
+                .is_some_and(|receiver| contains_expr(receiver, needle)),
+            Expr::ArrayLoad { array, index, .. } => {
+                contains_expr(array, needle) || contains_expr(index, needle)
+            }
+            Expr::ArrayLength(array) => contains_expr(array, needle),
+            Expr::Bin(_, left, right) | Expr::Cmp { left, right, .. } => {
+                contains_expr(left, needle) || contains_expr(right, needle)
+            }
+            Expr::Truthy(inner) | Expr::Neg(inner) | Expr::BitNot(inner) => {
+                contains_expr(inner, needle)
+            }
+            Expr::Cast { expr, .. } | Expr::InstanceOf { expr, .. } => contains_expr(expr, needle),
+            Expr::New { args, .. } => args.iter().any(|arg| contains_expr(arg, needle)),
+            Expr::NewArray { dimensions, .. } => dimensions
+                .iter()
+                .any(|dimension| contains_expr(dimension, needle)),
+            Expr::ArrayInitializer { values, .. } => {
+                values.iter().any(|value| contains_expr(value, needle))
+            }
+            Expr::Invoke { receiver, args, .. } => {
+                receiver
+                    .as_deref()
+                    .is_some_and(|receiver| contains_expr(receiver, needle))
+                    || args.iter().any(|arg| contains_expr(arg, needle))
+            }
+            Expr::Lambda { captures, .. } => captures
+                .iter()
+                .any(|capture| contains_expr(capture, needle)),
+            Expr::Ternary {
+                condition,
+                then,
+                otherwise,
+            } => {
+                contains_expr(condition, needle)
+                    || contains_expr(then, needle)
+                    || contains_expr(otherwise, needle)
+            }
+        }
+}
+
+fn replace_expr_in_stmt(statement: &mut Stmt, needle: &Expr, replacement: &Expr) -> bool {
+    match statement {
+        Stmt::Expression(expression)
+        | Stmt::Return(Some(expression))
+        | Stmt::Throw(expression)
+        | Stmt::MonitorEnter(expression)
+        | Stmt::MonitorExit(expression) => replace_expr_once(expression, needle, replacement),
+        Stmt::Assign { target, value } => {
+            replace_expr_once(value, needle, replacement)
+                || match target {
+                    AssignTarget::Array { .. } => false,
+                    AssignTarget::Field { receiver, .. } => receiver
+                        .as_deref_mut()
+                        .is_some_and(|receiver| replace_expr_once(receiver, needle, replacement)),
+                    AssignTarget::Local(_) => false,
+                }
+        }
+        Stmt::Increment { .. } | Stmt::Return(None) | Stmt::Nop => false,
+    }
+}
+
+fn replace_expr_once(expression: &mut Expr, needle: &Expr, replacement: &Expr) -> bool {
+    if expression == needle {
+        *expression = replacement.clone();
+        return true;
+    }
+    match expression {
+        Expr::Const(_) | Expr::Local(_) | Expr::Raw(_) => false,
+        Expr::Field { receiver, .. } => receiver
+            .as_deref_mut()
+            .is_some_and(|receiver| replace_expr_once(receiver, needle, replacement)),
+        Expr::ArrayLoad { array, index, .. } => {
+            replace_expr_once(array, needle, replacement)
+                || replace_expr_once(index, needle, replacement)
+        }
+        Expr::ArrayLength(array) => replace_expr_once(array, needle, replacement),
+        Expr::Bin(_, left, right) | Expr::Cmp { left, right, .. } => {
+            replace_expr_once(left, needle, replacement)
+                || replace_expr_once(right, needle, replacement)
+        }
+        Expr::Truthy(inner) | Expr::Neg(inner) | Expr::BitNot(inner) => {
+            replace_expr_once(inner, needle, replacement)
+        }
+        Expr::Cast { expr, .. } | Expr::InstanceOf { expr, .. } => {
+            replace_expr_once(expr, needle, replacement)
+        }
+        Expr::New { args, .. } => args
+            .iter_mut()
+            .any(|arg| replace_expr_once(arg, needle, replacement)),
+        Expr::NewArray { dimensions, .. } => dimensions
+            .iter_mut()
+            .any(|dimension| replace_expr_once(dimension, needle, replacement)),
+        Expr::ArrayInitializer { values, .. } => values
+            .iter_mut()
+            .any(|value| replace_expr_once(value, needle, replacement)),
+        Expr::Invoke { receiver, args, .. } => {
+            receiver
+                .as_deref_mut()
+                .is_some_and(|receiver| replace_expr_once(receiver, needle, replacement))
+                || args
+                    .iter_mut()
+                    .any(|arg| replace_expr_once(arg, needle, replacement))
+        }
+        Expr::Lambda { captures, .. } => captures
+            .iter_mut()
+            .any(|capture| replace_expr_once(capture, needle, replacement)),
+        Expr::Ternary {
+            condition,
+            then,
+            otherwise,
+        } => {
+            replace_expr_once(condition, needle, replacement)
+                || replace_expr_once(then, needle, replacement)
+                || replace_expr_once(otherwise, needle, replacement)
+        }
+    }
 }
 
 fn strip_trailing_return(nodes: &mut Vec<Node>) {

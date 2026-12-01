@@ -133,11 +133,6 @@ pub fn decode(class: &ClassFile, code: &[u8]) -> Result<Vec<Insn>> {
             return Err(DecodeError::UnexpectedEof(pos));
         }
 
-        // `newarray` is included in the no-operand-looking range above; fix it here.
-        if op == 188 {
-            operands.push(read_u1(code, &mut pos)?);
-        }
-
         let _ = class;
         result.push(Insn {
             offset: start as u16,
