@@ -1,0 +1,60 @@
+plugins {
+    id 'java'
+    id 'application'
+}
+
+repositories {
+    mavenCentral()
+}
+
+java {
+    toolchain {
+        languageVersion = JavaLanguageVersion.of(21)
+    }
+}
+
+application {
+    mainClass = 'testapp.Main'
+}
+
+dependencies {
+    implementation 'org.ow2.asm:asm:9.7.1'
+    implementation 'org.ow2.asm:asm-tree:9.7.1'
+    testImplementation platform('org.junit:junit-bom:5.11.4')
+    testImplementation 'org.junit.jupiter:junit-jupiter'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+}
+
+sourceSets {
+    poison {
+        java.srcDir 'src/poison/java'
+        compileClasspath += sourceSets.main.output
+        runtimeClasspath += output + compileClasspath
+    }
+}
+
+configurations.named('poisonImplementation') {
+    extendsFrom configurations.implementation
+}
+
+tasks.named('test') {
+    useJUnitPlatform()
+}
+
+tasks.register('poison', JavaExec) {
+    group = 'verification'
+    description = 'Generate Signature-poisoned copies of the compiled classes'
+    dependsOn tasks.named('classes')
+    classpath = sourceSets.poison.runtimeClasspath
+    mainClass = 'poison.SignaturePoisoner'
+    args layout.buildDirectory.dir('classes/java/main').get().asFile.absolutePath,
+         layout.buildDirectory.dir('poisoned').get().asFile.absolutePath
+}
+
+tasks.register('smokePoisoned', JavaExec) {
+    group = 'verification'
+    description = 'Run the app against poisoned classes to prove the JVM ignores Signature'
+    dependsOn tasks.named('poison')
+    classpath = files(layout.buildDirectory.dir('poisoned'))
+    mainClass = 'testapp.Main'
+}

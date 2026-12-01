@@ -2,8 +2,14 @@
 
 A Rust Java decompiler with a built-in **signature sanitizer**.
 
-Status: **scaffolded**. The crate layout exists and compiles; no decompilation
-passes are implemented yet.
+Status: **in progress**. The descriptor/signature grammar, erasure checks, and
+signature analyzer are implemented and tested. Class file reading and
+decompilation passes are not implemented yet.
+
+`testapp/` is a Gradle 9 / Java 21 project whose classes are rich in generic
+metadata. Its `poison` task writes deliberately corrupted copies into
+`build/poisoned`, and `smokePoisoned` confirms those classes still run — the JVM
+ignores `Signature`, so repair cannot change runtime semantics.
 
 ## Goals
 
@@ -26,6 +32,7 @@ passes are implemented yet.
 | `jvm-structure` | Statement graph, loop/switch/if/try reconstruction |
 | `jvm-print` | Java AST and pretty printer |
 | `cli` | `sigclean` / `rustflower` binaries |
+| `testapp` | Gradle corpus generator + Signature poisoner |
 
 `reference/vineflower` is a local, read-only reference checkout. See
 [REFERENCE.md](REFERENCE.md) before using it.
