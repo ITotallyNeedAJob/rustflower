@@ -102,6 +102,12 @@ pub enum Expr {
         is_static: bool,
         receiver: Option<Box<Expr>>,
     },
+    Lambda {
+        owner: String,
+        name: String,
+        desc: String,
+        captures: Vec<Expr>,
+    },
     Ternary {
         condition: Box<Expr>,
         then: Box<Expr>,
@@ -130,14 +136,8 @@ pub enum AssignTarget {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Stmt {
     Expression(Expr),
-    Assign {
-        target: AssignTarget,
-        value: Expr,
-    },
-    Increment {
-        local: u16,
-        delta: i32,
-    },
+    Assign { target: AssignTarget, value: Expr },
+    Increment { local: u16, delta: i32 },
     Return(Option<Expr>),
     Throw(Expr),
     MonitorEnter(Expr),

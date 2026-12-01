@@ -1,7 +1,6 @@
 package testapp;
 
 import java.io.Serializable;
-import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -14,18 +13,14 @@ public final class Generic<T extends Comparable<T> & Serializable> {
    }
 
    public <R extends T> String describe(List<R> values, T seed) {
-      int total = values.size() + (seed != null ? 1 : 0);
+      int total = values.size() + (seed == null ? 0 : 1);
       return "total=" + total;
    }
 
    public int sumAll() {
       int sum = 0;
-      Iterator var2 = this.nested.values().iterator();
-      while (var2.hasNext()) {
-         List<? extends T> values = (List<? extends T>) var2.next();
-         Iterator var4 = values.iterator();
-         while (var4.hasNext()) {
-            T value = (T) var4.next();
+      for (List<? extends T> values : this.nested.values()) {
+         for (T value : values) {
             if (value instanceof Integer i) {
                sum += i;
             }
@@ -34,13 +29,10 @@ public final class Generic<T extends Comparable<T> & Serializable> {
       return sum;
    }
 
-   public final static class Pair<K, V> {
+   public static final class Pair<K, V> {
       public final Map<K, List<V>> entries = new LinkedHashMap<>();
-      public Pair() {
-      }
-   
       public Entry<K, List<V>> first() {
-         return (Entry) this.entries.entrySet().iterator().next();
+         return this.entries.entrySet().iterator().next();
       }
    }
 }
