@@ -586,6 +586,10 @@ impl Printer<'_> {
                         "{}if ({condition_text}) {{\n",
                         INDENT.repeat(indent)
                     ));
+                    if let Some((slot, _)) = pattern {
+                        self.prepare_local_declaration(*slot);
+                        self.declared.insert(*slot);
+                    }
                     self.print_scoped_nodes(then_body, out, indent + 1);
                     if else_body.is_empty() {
                         out.push_str(&format!("{}}}\n", INDENT.repeat(indent)));
@@ -709,8 +713,9 @@ impl Printer<'_> {
                         let mut value = value.clone();
                         if let Expr::Cast { expr, ty: cast_ty } = &value {
                             let rendered = render_signature(cast_ty, &mut self.imports);
-                            if raw_type(&rendered) == raw_type(&ty)
-                                || self.is_type_variable(&raw_type(&ty))
+                            if !matches!(ty.as_str(), "boolean" | "byte" | "char" | "short" | "int" | "long" | "float" | "double")
+                                && (raw_type(&rendered) == raw_type(&ty)
+                                    || self.is_type_variable(&raw_type(&ty)))
                             {
                                 // Keep the check where javac inserted it, but
                                 // narrow it to the declared type: erasing a
