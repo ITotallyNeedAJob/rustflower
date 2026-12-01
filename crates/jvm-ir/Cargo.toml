@@ -1,0 +1,11 @@
+[package]
+name = "jvm-ir"
+description = "Bytecode IR, control flow graph, and dataflow analysis"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+petgraph.workspace = true
+jvm-codec.workspace = true

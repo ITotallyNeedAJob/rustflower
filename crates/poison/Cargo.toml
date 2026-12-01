@@ -1,0 +1,11 @@
+[package]
+name = "poison"
+description = "Detect and repair malformed Signature attributes"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+jvm-codec.workspace = true
+jvm-descriptor.workspace = true

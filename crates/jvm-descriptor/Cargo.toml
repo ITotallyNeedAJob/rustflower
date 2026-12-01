@@ -1,0 +1,9 @@
+[package]
+name = "jvm-descriptor"
+description = "JVM descriptor and generic signature grammar, erasure, verification"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+thiserror.workspace = true

@@ -1,0 +1,10 @@
+[package]
+name = "jvm-print"
+description = "Java AST and pretty printer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+jvm-structure.workspace = true

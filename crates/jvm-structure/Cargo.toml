@@ -1,0 +1,11 @@
+[package]
+name = "jvm-structure"
+description = "Structured control flow reconstruction"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+petgraph.workspace = true
+jvm-ir.workspace = true

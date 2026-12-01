@@ -1,0 +1,4 @@
+/target/
+/reference/vineflower/
+*.class
+*.jar

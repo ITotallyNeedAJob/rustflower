@@ -1,0 +1,9 @@
+[package]
+name = "jvm-codec"
+description = "Strict and lenient Java class file reading"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+thiserror.workspace = true
