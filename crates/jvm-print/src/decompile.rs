@@ -76,7 +76,6 @@ fn print_class_with(
         type_variables: class_type_variables(class),
         method_type_variables: HashSet::new(),
         class_access: access,
-        return_type: None,
         lambda_depth: 0,
     };
 
@@ -248,7 +247,6 @@ struct Printer<'a> {
     type_variables: HashSet<String>,
     method_type_variables: HashSet<String>,
     class_access: u16,
-    return_type: Option<String>,
     lambda_depth: usize,
 }
 
@@ -432,7 +430,6 @@ impl Printer<'_> {
                 let (params, ret) = descriptor_parts(descriptor, &mut self.imports);
                 (String::new(), params.join(", "), ret, Vec::new())
             });
-        self.return_type = (method.name != "<init>").then(|| result.clone());
         if throws.is_empty() {
             throws = method
                 .exceptions
@@ -764,19 +761,6 @@ impl Printer<'_> {
             }
             Stmt::Return(value) => match value {
                 Some(value) => {
-                    let mut value = value;
-                    let mut unwrapped = None;
-                    if let (Expr::Cast { expr, ty }, Some(expected)) =
-                        (value, self.return_type.clone())
-                    {
-                        let rendered = render_signature(ty, &mut self.imports);
-                        if raw_type(&rendered) == raw_type(&expected) {
-                            unwrapped = Some((**expr).clone());
-                        }
-                    }
-                    if let Some(expr) = unwrapped.as_ref() {
-                        value = expr;
-                    }
                     let text = self.expr(value, 0, false);
                     out.push_str(&format!("{padding}return {text};\n"));
                 }

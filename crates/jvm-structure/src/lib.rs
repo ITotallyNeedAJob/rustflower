@@ -672,38 +672,38 @@ fn simple_try_finally(
     Some(nodes)
 }
 
-fn recognize_for_each(nodes: &mut Vec<Node>, _locals: &[LocalInfo]) {
+fn recognize_for_each(nodes: &mut Vec<Node>, locals: &[LocalInfo]) {
     // Rewrite inner loops first. Nested enhanced-for loops place the inner
     // iterator initialization inside the outer loop body.
     for node in nodes.iter_mut() {
         match node {
             Node::While { body, .. } | Node::ForEach { body, .. } => {
-                recognize_for_each(body, _locals)
+                recognize_for_each(body, locals)
             }
             Node::If {
                 then_body,
                 else_body,
                 ..
             } => {
-                recognize_for_each(then_body, _locals);
-                recognize_for_each(else_body, _locals);
+                recognize_for_each(then_body, locals);
+                recognize_for_each(else_body, locals);
             }
             Node::TryCatch {
                 body,
                 catches,
                 finally_body,
             } => {
-                recognize_for_each(body, _locals);
+                recognize_for_each(body, locals);
                 for catch in catches {
-                    recognize_for_each(&mut catch.body, _locals);
+                    recognize_for_each(&mut catch.body, locals);
                 }
-                recognize_for_each(finally_body, _locals);
+                recognize_for_each(finally_body, locals);
             }
             Node::Switch { cases, default, .. } => {
                 for (_, body) in cases {
-                    recognize_for_each(body, _locals);
+                    recognize_for_each(body, locals);
                 }
-                recognize_for_each(default, _locals);
+                recognize_for_each(default, locals);
             }
             _ => {}
         }
@@ -713,7 +713,7 @@ fn recognize_for_each(nodes: &mut Vec<Node>, _locals: &[LocalInfo]) {
     while index < nodes.len() {
         let candidate = match &nodes[index] {
             Node::While { condition, body } => {
-                foreach_parts(condition, body).map(|(iterator, variable)| {
+                foreach_parts(condition, body, locals).map(|(iterator, variable)| {
                     (iterator, variable, iterator_used_in_body(body, iterator))
                 })
             }
@@ -750,7 +750,7 @@ fn recognize_for_each(nodes: &mut Vec<Node>, _locals: &[LocalInfo]) {
                 _ => None,
             };
             if let Some((array, bound, loop_index, variable, reduced_body)) = array_candidate {
-                let temporaries_used = [array, bound, loop_index]
+                let temporaries_used = [array, bound, loop_index, variable]
                     .iter()
                     .any(|slot| iterator_used_after(nodes, index, *slot));
                 if !temporaries_used
@@ -771,7 +771,7 @@ fn recognize_for_each(nodes: &mut Vec<Node>, _locals: &[LocalInfo]) {
     nodes.retain(|node| !matches!(node, Node::Simple(statements) if statements.is_empty()));
 }
 
-fn foreach_parts(condition: &Expr, body: &[Node]) -> Option<(u16, u16)> {
+fn foreach_parts(condition: &Expr, body: &[Node], locals: &[LocalInfo]) -> Option<(u16, u16)> {
     let condition = match condition {
         Expr::Cmp { left, right, .. } if matches!(&**right, Expr::Const(IConst::Bool(false))) => {
             &**left
@@ -792,7 +792,11 @@ fn foreach_parts(condition: &Expr, body: &[Node]) -> Option<(u16, u16)> {
             target: AssignTarget::Local(index),
             value,
         }) => {
-            let value = strip_foreach_value_wrappers(value);
+            let descriptor = locals
+                .iter()
+                .find(|variable| variable.index == *index)
+                .map(|variable| variable.descriptor.as_str())?;
+            let value = strip_foreach_value_wrappers(value, descriptor)?;
             match invocation_receiver(value, "next") {
                 Some(Expr::Local(next_iterator)) if *next_iterator == iterator => *index,
                 _ => return None,
@@ -863,6 +867,9 @@ fn array_foreach_parts(condition: &Expr, body: &[Node]) -> Option<(u16, u16, u16
     if nodes_use_local(&reduced, array)
         || nodes_use_local(&reduced, bound)
         || nodes_use_local(&reduced, loop_index)
+        || nodes_assign_local(&reduced, array)
+        || nodes_assign_local(&reduced, bound)
+        || nodes_assign_local(&reduced, loop_index)
     {
         return None;
     }
@@ -950,37 +957,53 @@ fn strip_casts(mut expression: &Expr) -> &Expr {
     expression
 }
 
-/// Strip the shapes javac puts around `Iterator.next()`: a checkcast for an
-/// erased generic, and optionally a primitive unboxing call.
-fn strip_foreach_value_wrappers(mut expression: &Expr) -> &Expr {
+/// Strip only the wrappers javac adds for the loop variable's own type.
+/// A cast to another type can be an explicit user downcast and must keep the
+/// loop in indexed/iterator form rather than changing its runtime behavior.
+fn strip_foreach_value_wrappers<'a>(
+    mut expression: &'a Expr,
+    mut expected_descriptor: &str,
+) -> Option<&'a Expr> {
     loop {
-        expression = strip_casts(expression);
-        let is_unboxing = matches!(
-            expression,
-            Expr::Invoke { name, args, receiver: Some(_), .. }
-                if args.is_empty()
-                    && matches!(
-                        name.as_str(),
-                        "intValue"
-                            | "longValue"
-                            | "doubleValue"
-                            | "floatValue"
-                            | "booleanValue"
-                            | "byteValue"
-                            | "charValue"
-                            | "shortValue"
-                    )
-        );
-        if !is_unboxing {
-            return expression;
+        if let Expr::Cast { expr, ty } = expression {
+            let cast_descriptor = if ty.starts_with('[') {
+                ty.clone()
+            } else {
+                format!("L{ty};")
+            };
+            if cast_descriptor != expected_descriptor {
+                return None;
+            }
+            expression = expr;
+            continue;
         }
-        let Expr::Invoke {
-            receiver: Some(receiver),
-            ..
-        } = expression
-        else {
-            return expression;
+
+        let unboxing = match expression {
+            Expr::Invoke {
+                name,
+                args,
+                receiver: Some(receiver),
+                ..
+            } if args.is_empty() => match name.as_str() {
+                "intValue" => Some(("I", "Ljava/lang/Integer;", receiver)),
+                "longValue" => Some(("J", "Ljava/lang/Long;", receiver)),
+                "doubleValue" => Some(("D", "Ljava/lang/Double;", receiver)),
+                "floatValue" => Some(("F", "Ljava/lang/Float;", receiver)),
+                "booleanValue" => Some(("Z", "Ljava/lang/Boolean;", receiver)),
+                "byteValue" => Some(("B", "Ljava/lang/Byte;", receiver)),
+                "charValue" => Some(("C", "Ljava/lang/Character;", receiver)),
+                "shortValue" => Some(("S", "Ljava/lang/Short;", receiver)),
+                _ => None,
+            },
+            _ => None,
         };
+        let Some((primitive, wrapper, receiver)) = unboxing else {
+            return Some(expression);
+        };
+        if primitive != expected_descriptor {
+            return None;
+        }
+        expected_descriptor = wrapper;
         expression = receiver;
     }
 }
@@ -1053,14 +1076,18 @@ fn iterator_used_in_body(body: &[Node], iterator: u16) -> bool {
 /// same slot for a later, independent loop.
 fn iterator_used_after(nodes: &[Node], index: usize, iterator: u16) -> bool {
     for node in &nodes[index + 1..] {
-        if node_assigns_local(node, iterator) {
-            return false;
-        }
         if node_uses_local(node, iterator) {
             return true;
         }
+        if node_assigns_local(node, iterator) {
+            return false;
+        }
     }
     false
+}
+
+fn nodes_assign_local(nodes: &[Node], slot: u16) -> bool {
+    nodes.iter().any(|node| node_assigns_local(node, slot))
 }
 
 fn node_assigns_local(node: &Node, slot: u16) -> bool {
@@ -1072,9 +1099,37 @@ fn node_assigns_local(node: &Node, slot: u16) -> bool {
                     target: AssignTarget::Local(index),
                     ..
                 } if *index == slot
+            ) || matches!(
+                statement,
+                Stmt::Increment { local, .. } if *local == slot
             )
         }),
-        _ => false,
+        Node::If {
+            then_body,
+            else_body,
+            ..
+        } => nodes_assign_local(then_body, slot) || nodes_assign_local(else_body, slot),
+        Node::While { body, .. } | Node::ForEach { body, .. } => nodes_assign_local(body, slot),
+        Node::TryCatch {
+            body,
+            catches,
+            finally_body,
+        } => {
+            nodes_assign_local(body, slot)
+                || catches
+                    .iter()
+                    .any(|catch| nodes_assign_local(&catch.body, slot))
+                || nodes_assign_local(finally_body, slot)
+        }
+        Node::Switch {
+            cases, default, ..
+        } => {
+            cases
+                .iter()
+                .any(|(_, body)| nodes_assign_local(body, slot))
+                || nodes_assign_local(default, slot)
+        }
+        Node::Break | Node::Continue => false,
     }
 }
 
@@ -1258,12 +1313,15 @@ fn collapse_return_ternaries(nodes: &mut Vec<Node>) {
             ) if else_body.is_empty() && then_body.len() == 1 => {
                 let then = returned_expression(&then_body[0]);
                 let otherwise = returned_expression(tail);
-                then.zip(otherwise).map(|(then, otherwise)| {
-                    Node::Simple(vec![Stmt::Return(Some(Expr::Ternary {
+                then.zip(otherwise).and_then(|(then, otherwise)| {
+                    if !matches!(then, Expr::Const(_)) || !matches!(otherwise, Expr::Const(_)) {
+                        return None;
+                    }
+                    Some(Node::Simple(vec![Stmt::Return(Some(Expr::Ternary {
                         condition: Box::new(condition.clone()),
                         then: Box::new(then),
                         otherwise: Box::new(otherwise),
-                    }))])
+                    }))]))
                 })
             }
             _ => None,

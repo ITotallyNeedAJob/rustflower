@@ -32,7 +32,7 @@ public final class Generic<T extends Comparable<T> & Serializable> {
    public static final class Pair<K, V> {
       public final Map<K, List<V>> entries = new LinkedHashMap<>();
       public Entry<K, List<V>> first() {
-         return this.entries.entrySet().iterator().next();
+         return (Entry) this.entries.entrySet().iterator().next();
       }
    }
 }
