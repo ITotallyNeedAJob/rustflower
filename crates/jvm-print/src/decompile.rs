@@ -886,6 +886,8 @@ impl Printer<'_> {
                     } else {
                         match receiver.as_deref() {
                             Some(Expr::Local(0)) if self.instance => "this.".to_string(),
+                        Some(Expr::Const(IConst::Int(0))) if self.instance => "this.".to_string(),
+                            Some(Expr::Const(IConst::Int(0))) if self.instance => "this.".to_string(),
                             None => "this.".to_string(),
                             Some(receiver) => format!("{}.", self.expr(receiver, 15, false)),
                         }
@@ -1128,6 +1130,7 @@ impl Printer<'_> {
                 } else {
                     match receiver.as_deref() {
                         Some(Expr::Local(0)) if self.instance => "this.".to_string(),
+                        Some(Expr::Const(IConst::Int(0))) if self.instance => "this.".to_string(),
                         None => "this.".to_string(),
                         Some(receiver) => format!("{}.", self.expr(receiver, 15, false)),
                     }
@@ -1308,6 +1311,7 @@ impl Printer<'_> {
                 } else {
                     match receiver.as_deref() {
                         Some(Expr::Local(0)) if self.instance => String::new(),
+                        Some(Expr::Const(IConst::Int(0))) if self.instance => String::new(),
                         None => String::new(),
                         Some(receiver) => self.expr(receiver, 15, false),
                     }
