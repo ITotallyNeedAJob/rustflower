@@ -187,14 +187,17 @@ fn make_cmp(operator: CmpOp, left: Expr, right: Expr, reference: bool) -> Expr {
 }
 
 fn array_store_descriptor(op: u8) -> &'static str {
+    // 83 is `aastore` (reference), so the primitive stores start at 84.
+    // Treating 83 as a byte store and 84 as a char store silently corrupts
+    // every reference array write and every boolean[]/char[] write.
     match op {
         79 => "I",
         80 => "J",
         81 => "F",
         82 => "D",
-        83 => "B",
-        84 => "C",
-        85 => "S",
+        84 => "B",
+        85 => "C",
+        86 => "S",
         _ => "Ljava/lang/Object;",
     }
 }
