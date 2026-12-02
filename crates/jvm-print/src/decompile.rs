@@ -501,7 +501,7 @@ impl Printer<'_> {
                 fold_array_initializers(&mut nodes);
                 remove_initializer_assignments(&mut nodes, &self.field_initializers);
                 strip_trailing_return(&mut nodes);
-                if nodes.is_empty() {
+                if nodes.is_empty() || self.class.is_interface() {
                     return String::new();
                 }
                 self.print_nodes(&nodes, &mut out, indent + 1);
@@ -1221,12 +1221,18 @@ impl Printer<'_> {
                 (15, format!("new {element}[]{{{values}}}"))
             }
             Expr::NewArray { ty, dimensions } => {
-                let element = if ty.starts_with('[') {
-                    render_descriptor(ty, &mut self.imports)
-                } else if ty.contains('/') {
-                    self.imports.simple(ty.as_str())
+                let mut base_ty = ty.as_str();
+                for _ in 0..dimensions.len().saturating_sub(1) {
+                    if let Some(rest) = base_ty.strip_prefix('[') {
+                        base_ty = rest;
+                    }
+                }
+                let element = if base_ty.starts_with('[') || base_ty.starts_with('L') {
+                    render_descriptor(base_ty, &mut self.imports)
+                } else if base_ty.contains('/') {
+                    self.imports.simple(base_ty)
                 } else {
-                    ty.clone()
+                    base_ty.to_string()
                 };
                 let dimensions = dimensions
                     .iter()
