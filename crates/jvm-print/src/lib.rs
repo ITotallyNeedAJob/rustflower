@@ -6,7 +6,7 @@
 pub mod decompile;
 pub mod types;
 
-pub use decompile::print_class;
+pub use decompile::{print_class, print_class_with_unknown, referenced_class_names, watermark};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IndentStyle {

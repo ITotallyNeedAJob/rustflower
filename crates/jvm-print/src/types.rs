@@ -57,7 +57,12 @@ impl Imports {
             None => ("", internal.as_str()),
         };
 
-        if let Some((outer, inner)) = tail.rsplit_once('$') {
+        // A `$` can be part of the identifier rather than a nesting separator:
+        // gson's `$Gson$Preconditions` is a *top-level* class. Names whose
+        // simple part starts with `$` are treated as literal identifiers.
+        let literal_dollar = tail.starts_with('$');
+
+        if let Some((outer, inner)) = (!literal_dollar).then(|| tail.rsplit_once('$')).flatten() {
             if let Some(anonymous) = anonymous_source_name(outer, inner) {
                 if package != self.current_package && !package.is_empty() {
                     let source_name = format!("{}.{}", package.replace('/', "."), anonymous);
@@ -76,7 +81,7 @@ impl Imports {
             if package == self.current_package {
                 return format!("{outer_simple}.{inner}");
             }
-            let dotted = internal.replace('/', ".");
+            let dotted = source_class_name(&internal);
             self.names
                 .entry(dotted)
                 .or_insert_with(|| inner.to_string());
@@ -86,7 +91,7 @@ impl Imports {
         if package == self.current_package || package.is_empty() {
             return tail.to_string();
         }
-        let dotted = internal.replace('/', ".");
+        let dotted = source_class_name(&internal);
         self.names.entry(dotted).or_insert_with(|| tail.to_string());
         tail.to_string()
     }
@@ -94,16 +99,13 @@ impl Imports {
     pub fn lines(&self) -> Vec<String> {
         // Nested classes are stored with their binary `$` name; imports use
         // source-level dots (`java.util.Map.Entry`).
-        self.names
-            .keys()
-            .map(|name| name.replace('$', "."))
-            .collect()
+        self.names.keys().cloned().collect()
     }
 }
 
 pub fn render_descriptor(descriptor: &str, imports: &mut Imports) -> String {
     let Ok(field) = jvm_descriptor::parse_field_descriptor(descriptor) else {
-        return descriptor.replace('/', ".").replace('$', ".");
+        return source_class_name(descriptor);
     };
     render_field_type(&field, imports)
 }
@@ -273,4 +275,18 @@ pub fn primitive(byte: u8) -> String {
 
 pub fn has_type_arguments(java_type: &str) -> bool {
     java_type.contains('<')
+}
+
+/// Binary class name to source form.
+///
+/// `Outer$Inner` is `Outer.Inner`, but a `$` can also be part of the identifier
+/// itself -- gson ships `$Gson$Types` and `$Gson$Preconditions`, whose source
+/// names contain the dollar signs literally. A name that *starts* with `$` is
+/// one of those, so keep every `$` in it.
+pub fn source_class_name(binary: &str) -> String {
+    let name = binary.replace('/', ".");
+    match name.rsplit('.').next() {
+        Some(simple) if simple.starts_with('$') => name,
+        _ => name.replace('$', "."),
+    }
 }

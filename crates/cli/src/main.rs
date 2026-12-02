@@ -146,6 +146,18 @@ fn decompile(input: &Path, _mode: Mode, out: &Path) -> Result<()> {
         }
     }
 
+    // Every type this run emits a source file for, including the nested ones
+    // that end up inside their outer class.
+    let mut known_classes: HashSet<String> = classes
+        .iter()
+        .map(|class| class.this_class.clone())
+        .collect();
+    for class in &classes {
+        for entry in &class.inner_classes {
+            known_classes.insert(entry.inner_class.clone());
+        }
+    }
+
     fs::create_dir_all(out)?;
     let mut written = 0;
     for index in 0..classes.len() {
@@ -165,7 +177,18 @@ fn decompile(input: &Path, _mode: Mode, out: &Path) -> Result<()> {
                 indices.iter().map(|child| &classes[*child]).collect(),
             );
         }
-        let source = jvm_print::print_class(class, &nested, false);
+        let unknown: Vec<String> = jvm_print::referenced_class_names(class)
+            .into_iter()
+            .filter(|name| !known_classes.contains(name))
+            .filter(|name| {
+                // Types from the platform are not "missing"; they simply live
+                // outside the input we were handed.
+                !["java/", "javax/", "jdk/", "sun/", "com/sun/"]
+                    .iter()
+                    .any(|prefix| name.starts_with(prefix))
+            })
+            .collect();
+        let source = jvm_print::print_class_with_unknown(class, &nested, &unknown);
         let package = class
             .this_class
             .rsplit_once('/')

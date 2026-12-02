@@ -100,7 +100,7 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
 name = "cli"
-version = "0.1.0"
+version = "1.0.0-prerelease-v2"
 dependencies = [
  "anyhow",
  "clap",
@@ -158,21 +158,21 @@ checksum = "a6cb138bb79a146c1bd460005623e142ef0181e3d0219cb493e02f7d08a35695"
 
 [[package]]
 name = "jvm-codec"
-version = "0.1.0"
+version = "1.0.0-prerelease-v2"
 dependencies = [
  "thiserror",
 ]
 
 [[package]]
 name = "jvm-descriptor"
-version = "0.1.0"
+version = "1.0.0-prerelease-v2"
 dependencies = [
  "thiserror",
 ]
 
 [[package]]
 name = "jvm-ir"
-version = "0.1.0"
+version = "1.0.0-prerelease-v2"
 dependencies = [
  "jvm-codec",
  "petgraph",
@@ -181,7 +181,7 @@ dependencies = [
 
 [[package]]
 name = "jvm-print"
-version = "0.1.0"
+version = "1.0.0-prerelease-v2"
 dependencies = [
  "jvm-codec",
  "jvm-descriptor",
@@ -192,7 +192,7 @@ dependencies = [
 
 [[package]]
 name = "jvm-structure"
-version = "0.1.0"
+version = "1.0.0-prerelease-v2"
 dependencies = [
  "jvm-ir",
  "petgraph",
@@ -217,7 +217,7 @@ dependencies = [
 
 [[package]]
 name = "poison"
-version = "0.1.0"
+version = "1.0.0-prerelease-v2"
 dependencies = [
  "jvm-codec",
  "jvm-descriptor",

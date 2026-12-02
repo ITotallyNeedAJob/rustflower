@@ -13,6 +13,113 @@ use crate::types::{
 
 const INDENT: &str = "   ";
 
+/// Banner stamped on every emitted file, so a decompiled tree is identifiable.
+pub fn watermark() -> String {
+    format!("rustflower-v{}", env!("CARGO_PKG_VERSION"))
+}
+
+/// Types referenced by this class that the caller could not resolve.
+///
+/// CFR-style: the file says up front which classes were missing, instead of
+/// leaving the reader to work it out from a javac error.
+pub fn print_class_with_unknown(
+    class: &ClassFile,
+    children: &HashMap<String, Vec<&ClassFile>>,
+    unknown: &[String],
+) -> String {
+    let mut source = print_class(class, children, false);
+    let mut header = format!("/*\n * Decompiled with {}.\n", watermark());
+    if !unknown.is_empty() {
+        header.push_str(" *\n * Could not load the following classes:\n");
+        for name in unknown {
+            header.push_str(&format!(" *  {}\n", name.replace('/', ".")));
+        }
+    }
+    header.push_str(" */\n");
+    source.insert_str(0, &header);
+    source
+}
+
+/// Class names this class mentions: constant-pool classes, the supertype
+/// chain, descriptors and generic signatures, and caught exception types.
+pub fn referenced_class_names(class: &ClassFile) -> Vec<String> {
+    let mut names: HashSet<String> = HashSet::new();
+    let mut add_descriptor = |text: &str, names: &mut HashSet<String>| {
+        // Walk the descriptor properly: after reading `L…;` continue *past* the
+        // separator, otherwise the `L` inside `LinkedList` starts a bogus name.
+        let chars: Vec<char> = text.chars().collect();
+        let mut cursor = 0usize;
+        while cursor < chars.len() {
+            let previous = if cursor == 0 { ' ' } else { chars[cursor - 1] };
+            let starts_type = matches!(previous, ' ' | '[' | '(' | ')' | ';' | '<' | '>' | ',' | '+' | '-');
+            if chars[cursor] != 'L' || !starts_type {
+                cursor += 1;
+                continue;
+            }
+            let mut end = cursor + 1;
+            while end < chars.len() && chars[end] != ';' && chars[end] != '<' {
+                end += 1;
+            }
+            let name: String = chars[cursor + 1..end].iter().collect();
+            if !name.is_empty()
+                && !name.contains('(')
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "/$_".contains(c))
+            {
+                names.insert(name);
+            }
+            cursor = end + 1;
+        }
+    };
+    for index in 1..class.constant_pool.len() as u16 {
+        if let Ok(jvm_codec::CpEntry::Class(name_index)) =
+            class.constant_pool.get(index)
+        {
+            // `CpEntry::Class` already holds the index of the name's Utf8.
+            if let Ok(name) = class.constant_pool.utf8(*name_index) {
+                if !name.starts_with('[') {
+                    names.insert(name.to_string());
+                } else {
+                    let descriptor = name.to_string();
+                    add_descriptor(&descriptor, &mut names);
+                }
+            }
+        }
+    }
+    if let Some(super_class) = &class.super_class {
+        names.insert(super_class.clone());
+    }
+    for interface in &class.interfaces {
+        names.insert(interface.clone());
+    }
+    for field in &class.fields {
+        add_descriptor(&field.descriptor, &mut names);
+        if let Some(signature) = &field.signature {
+            add_descriptor(signature, &mut names);
+        }
+    }
+    for method in &class.methods {
+        add_descriptor(&method.descriptor, &mut names);
+        if let Some(signature) = &method.signature {
+            add_descriptor(signature, &mut names);
+        }
+        if let Some(code) = &method.code {
+            for handler in &code.exception_table {
+                if let Some(catch_type) = &handler.catch_type {
+                    names.insert(catch_type.clone());
+                }
+            }
+        }
+    }
+    if let Some(signature) = &class.signature {
+        add_descriptor(signature, &mut names);
+    }
+    let mut names: Vec<String> = names.into_iter().collect();
+    names.sort();
+    names
+}
+
 pub fn print_class(
     class: &ClassFile,
     children: &HashMap<String, Vec<&ClassFile>>,
