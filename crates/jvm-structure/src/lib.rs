@@ -182,7 +182,86 @@ impl<'a> Context<'a> {
                     // branch makes the recursive interval builder re-read the outer
                     // loop backedge and can duplicate the remaining CFG exponentially.
                     if target >= end {
-                        nodes.push(Node::Break);
+                        // ...unless the region *is* the loop: when an if/else body
+                        // holds `for (int i = 0; ...)` javac emits the test at the
+                        // top of the body, exiting straight to the join that ends
+                        // the body, and puts the back edge at the very bottom. The
+                        // escape test is then the loop condition, not a `break`.
+                        // Distinguish the two by where the bottom `goto` goes: a
+                        // loop test jumps to a header *inside* this region, a
+                        // break's back edge jumps to one outside it.
+                        let back_edge = self
+                            .last_before(end)
+                            .filter(|last| last.insn.offset >= next_pc)
+                            .filter(|last| is_goto(effective_op(last)));
+                        if let Some(back_edge) = back_edge {
+                            let header = back_edge.insn.target.unwrap_or(start);
+                            // The back edge must be the region's last step, and
+                            // everything from the region start to the test must
+                            // be straight-line code -- otherwise the `goto` is
+                            // some nested loop's back edge and this branch is a
+                            // genuine escape, not a loop condition.
+                            let back_edge_is_last = self
+                                .steps
+                                .iter()
+                                .all(|other| {
+                                    other.insn.offset <= back_edge.insn.offset
+                                        || other.insn.offset >= end
+                                });
+                            let test_is_straight_line = self.steps.iter().all(|other| {
+                                other.insn.offset < header
+                                    || other.insn.offset >= pc
+                                    || (other.cond.is_none() && other.emitted.is_empty())
+                            });
+                            let preheader_is_straight_line = self
+                                .steps
+                                .iter()
+                                .all(|other| {
+                                    other.insn.offset < start
+                                        || other.insn.offset >= header
+                                        || other.cond.is_none()
+                                });
+                            if header >= start
+                                && header <= pc
+                                && back_edge_is_last
+                                && test_is_straight_line
+                                && preheader_is_straight_line
+                            {
+                                let body = self.build(next_pc, back_edge.insn.offset, depth + 1);
+                                nodes.push(Node::While {
+                                    condition: negate(condition),
+                                    body,
+                                });
+                                flush(&mut nodes, &mut pending);
+                                pc = end;
+                                continue;
+                            }
+                        }
+                        // Inside a loop body the escape is a guarded `break`;
+                        // emitting it unconditionally would drop the guard (and
+                        // the body after it, which reads as unreachable).
+                        if self.loop_headers.is_empty() {
+                            // Nothing to break out of: the branch simply skips
+                            // the rest of this block (the region's exit is an
+                            // enclosing join), so guard the remainder with the
+                            // inverse condition instead of dropping it.
+                            let rest = self.build(next_pc, end, depth + 1);
+                            nodes.push(Node::If {
+                                condition: negate(condition),
+                                then_body: rest,
+                                else_body: Vec::new(),
+                                pattern: None,
+                            });
+                            pc = end;
+                            continue;
+                        } else {
+                            nodes.push(Node::If {
+                                condition: condition.clone(),
+                                then_body: vec![Node::Break],
+                                else_body: Vec::new(),
+                                pattern: None,
+                            });
+                        }
                         pc = next_pc;
                         continue;
                     }
@@ -307,6 +386,24 @@ impl<'a> Context<'a> {
                         }
                     }
 
+                    // `a || b || c` short-circuiting into one shared body: every
+                    // test up to the body jumps *to* it, and the last one jumps
+                    // *past* it.  Fold the whole chain into a single condition,
+                    // otherwise each test's escape reads as a separate guard and
+                    // the shared body is emitted once per test.
+                    if let Some((combined, body_end)) = self.short_circuit_chain(pc, next_pc, target)
+                    {
+                        let body = self.build(target, body_end, depth + 1);
+                        nodes.push(Node::If {
+                            condition: combined,
+                            then_body: body,
+                            else_body: Vec::new(),
+                            pattern: None,
+                        });
+                        pc = body_end;
+                        continue;
+                    }
+
                     let then_body = self.build(next_pc, target, depth + 1);
                     nodes.push(make_if(condition.clone(), then_body, Vec::new()));
                     pc = target;
@@ -414,6 +511,48 @@ impl<'a> Context<'a> {
     }
 }
 
+impl Context<'_> {
+    /// Recognise `a || b || ...` compiled as a chain of tests that all jump to
+    /// one shared body, the last of them jumping past it.
+    ///
+    /// Returns the disjunction of the tests and the offset where the body ends.
+    fn short_circuit_chain(&self, pc: u16, next_pc: u16, body: u16) -> Option<(Expr, u16)> {
+        let mut terms: Vec<Expr> = vec![self.step(pc)?.cond.clone()?];
+        let mut scan = next_pc;
+        let mut body_end = None;
+        let mut guard = 0usize;
+        while scan < body && guard < 4096 {
+            guard += 1;
+            let step = self.step(scan)?;
+            let step_next = scan.checked_add(step.insn.size as u16)?;
+            match &step.cond {
+                Some(condition) => {
+                    let target = step.insn.target.unwrap_or(step_next);
+                    if target == body {
+                        terms.push(condition.clone());
+                    } else if step_next == body && target > body {
+                        // Last test: falls into the body when it is not taken.
+                        terms.push(negate(condition));
+                        body_end = Some(target);
+                    } else {
+                        return None;
+                    }
+                }
+                // Operands feeding the next test; anything with an effect means
+                // this is not a plain condition chain.
+                None => {
+                    if !step.emitted.is_empty() {
+                        return None;
+                    }
+                }
+            }
+            scan = step_next;
+        }
+        let body_end = body_end?;
+        Some((terms.into_iter().reduce(|left, right| Expr::Bin(BinOp::CondOr, Box::new(left), Box::new(right)))?, body_end))
+    }
+}
+
 /// Turn a forward conditional branch into a Java `if`.
 ///
 /// Bytecode branches to `target` when `condition` is true. javac uses that
@@ -467,6 +606,7 @@ pub fn structure(steps: &[Step], locals: &[LocalInfo], code_length: u16) -> Vec<
         loop_headers: Vec::new(),
     };
     let mut nodes = context.build(0, code_length, 0);
+    prune_empty_conditionals(&mut nodes);
     recognize_for_each(&mut nodes, locals);
     recognize_instanceof_patterns(&mut nodes);
     collapse_return_ternaries(&mut nodes);
@@ -739,6 +879,60 @@ fn simple_try_finally(
     }];
     nodes.extend(continuation);
     Some(nodes)
+}
+
+/// Drop `if (cond) {}` shells.
+///
+/// When a branch diamond folds into an expression, the two arms are consumed by
+/// the ternary and the interval builder is left with a conditional whose both
+/// bodies are empty.  The condition is still evaluated by the ternary, so the
+/// shell carries no meaning and only renders as an empty block.
+fn prune_empty_conditionals(nodes: &mut Vec<Node>) {
+    for node in nodes.iter_mut() {
+        match node {
+            Node::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                prune_empty_conditionals(then_body);
+                prune_empty_conditionals(else_body);
+            }
+            Node::While { body, .. } | Node::ForEach { body, .. } => {
+                prune_empty_conditionals(body);
+            }
+            Node::Switch {
+                cases, default, ..
+            } => {
+                for (_, body) in cases.iter_mut() {
+                    prune_empty_conditionals(body);
+                }
+                prune_empty_conditionals(default);
+            }
+            Node::TryCatch {
+                body,
+                catches,
+                finally_body,
+            } => {
+                prune_empty_conditionals(body);
+                for catch in catches.iter_mut() {
+                    prune_empty_conditionals(&mut catch.body);
+                }
+                prune_empty_conditionals(finally_body);
+            }
+            _ => {}
+        }
+    }
+    nodes.retain(|node| {
+        !matches!(
+            node,
+            Node::If {
+                then_body,
+                else_body,
+                ..
+            } if then_body.is_empty() && else_body.is_empty()
+        )
+    });
 }
 
 fn recognize_for_each(nodes: &mut Vec<Node>, locals: &[LocalInfo]) {
