@@ -223,7 +223,11 @@ fn print_class_with(
             })
             .collect::<Vec<_>>()
             .join(", ");
-        header.push_str(&format!(" implements {rendered}"));
+        if class.is_interface() {
+            header.push_str(&format!(" extends {rendered}"));
+        } else {
+            header.push_str(&format!(" implements {rendered}"));
+        }
     }
 
     let mut out = String::new();
@@ -573,8 +577,11 @@ impl Printer<'_> {
         };
 
         if method.name == "<init>" {
-            out.push_str(&method_name);
             out.push_str(&type_parameters);
+            if !type_parameters.is_empty() {
+                out.push(' ');
+            }
+            out.push_str(&method_name);
         } else {
             out.push_str(&type_parameters);
             if !type_parameters.is_empty() {
