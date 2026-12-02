@@ -487,7 +487,9 @@ pub fn local_versions(method: &MethodInfo, insns: &[Insn]) -> HashMap<(u16, u16)
 fn versioned_local(method: &MethodInfo, insn: &Insn, versions: &HashMap<(u16, u16), u16>) -> u16 {
     let op = effective_op(insn);
     let slot = if op == 132 {
-        insn.operands.first().copied().unwrap_or(0) as u16
+        // `wide iinc` stores the operand bytes as [opcode, slot, delta].
+        let index = if insn.op == 196 { 1 } else { 0 };
+        insn.operands.get(index).copied().unwrap_or(0) as u16
     } else {
         local_index(insn)
     };
@@ -653,9 +655,11 @@ fn transfer(
             }
         }
         132 => {
+            // `wide iinc` stores the operand bytes as [opcode, slot, delta].
+            let delta_index = if insn.op == 196 { 2 } else { 1 };
             emitted.push(Stmt::Increment {
                 local: versioned_local(method, insn, versions),
-                delta: insn.operands.get(1).copied().unwrap_or(1) as i32,
+                delta: insn.operands.get(delta_index).copied().unwrap_or(1) as i32,
             });
         }
         133..=147 => {

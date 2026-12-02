@@ -1176,6 +1176,24 @@ impl Printer<'_> {
                     if self.declared.insert(*slot) {
                         let ty = self.local_type(*slot);
                         let mut value = value.clone();
+                        // A local declared with a type variable cannot take a
+                        // bare `Object`-erased expression: the inference that
+                        // made it `T` in the original is gone.
+                        if self.is_type_variable(&raw_type(&ty))
+                            && !matches!(value, Expr::Cast { .. } | Expr::Const(_))
+                        {
+                            let erased = descriptor_of(&value, &self.locals)
+                                .map(|descriptor| {
+                                    raw_type(&render_signature(&descriptor, &mut Imports::new("")))
+                                })
+                                .unwrap_or_default();
+                            if erased == "Object" {
+                                value = Expr::Cast {
+                                    expr: Box::new(value),
+                                    ty: ty.clone(),
+                                };
+                            }
+                        }
                         if let Expr::Cast { expr, ty: cast_ty } = &value {
                             let rendered = render_signature(cast_ty, &mut self.imports);
                             if !matches!(
@@ -3021,6 +3039,10 @@ fn raw_type(ty: &str) -> String {
 }
 
 fn fold_array_initializers(nodes: &mut Vec<Node>) {
+    // A `dup`-built array whose only use is the *next* node's condition (a
+    // varargs call in an `if`, typically) cannot be folded statement by
+    // statement: its use is a node, not a statement.
+    fold_array_initializers_into_conditions(nodes);
     for node in nodes {
         match node {
             Node::Simple(statements) => fold_array_initializer_statements(statements),
@@ -3132,6 +3154,107 @@ fn fold_array_initializer_statements(statements: &mut Vec<Stmt>) {
         if !changed {
             break;
         }
+    }
+}
+
+/// Fold the trailing array stores of a block into the condition of the node
+/// that follows it.
+fn fold_array_initializers_into_conditions(nodes: &mut Vec<Node>) {
+    let mut index = 0;
+    while index + 1 < nodes.len() {
+        let simple = matches!(&nodes[index], Node::Simple(_));
+        let carries_condition = matches!(
+            &nodes[index + 1],
+            Node::If { .. } | Node::While { .. }
+        );
+        if !simple || !carries_condition {
+            index += 1;
+            continue;
+        }
+        let Node::Simple(statements) = &nodes[index] else {
+            index += 1;
+            continue;
+        };
+        // Walk back over the trailing run of `(new T[n])[i] = v` stores.
+        let mut first = statements.len();
+        while first > 0 {
+            let Some((array, _, _)) = array_store_parts(&statements[first - 1]) else {
+                break;
+            };
+            if !matches!(array, Expr::NewArray { .. }) {
+                break;
+            }
+            first -= 1;
+        }
+        if first == statements.len() {
+            index += 1;
+            continue;
+        }
+        let mut entries = Vec::new();
+        let mut array: Option<Expr> = None;
+        let mut usable = true;
+        for statement in &statements[first..] {
+            let Some((candidate, position, value)) = array_store_parts(statement) else {
+                usable = false;
+                break;
+            };
+            match &array {
+                None => array = Some(candidate),
+                Some(expected) if *expected == candidate => {}
+                Some(_) => {
+                    usable = false;
+                    break;
+                }
+            }
+            entries.push((position, value));
+        }
+        let Some(array) = array else {
+            index += 1;
+            continue;
+        };
+        entries.sort_by_key(|(position, _)| *position);
+        let contiguous = entries
+            .iter()
+            .enumerate()
+            .all(|(expected, (position, _))| *position == expected as i32);
+        let mut condition = match &nodes[index + 1] {
+            Node::If { condition, .. } | Node::While { condition, .. } => condition.clone(),
+            _ => unreachable!(),
+        };
+        let Expr::NewArray { ty, .. } = &array else {
+            index += 1;
+            continue;
+        };
+        if !usable || !contiguous || count_expr(&condition, &array) != 1 {
+            index += 1;
+            continue;
+        }
+        let initializer = Expr::ArrayInitializer {
+            ty: ty.clone(),
+            values: entries.into_iter().map(|(_, value)| value).collect(),
+        };
+        if !replace_expr_once(&mut condition, &array, &initializer) {
+            index += 1;
+            continue;
+        }
+        if let Node::Simple(statements) = &mut nodes[index] {
+            statements.truncate(first);
+        }
+        match &mut nodes[index + 1] {
+            Node::If {
+                condition: slot, ..
+            }
+            | Node::While {
+                condition: slot, ..
+            } => *slot = condition,
+            _ => unreachable!(),
+        }
+        if matches!(&nodes[index], Node::Simple(statements) if statements.is_empty()) {
+            nodes.remove(index);
+            index = index.saturating_sub(1);
+            continue;
+        }
+        index += 1;
     }
 }
 
