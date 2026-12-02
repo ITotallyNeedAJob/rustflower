@@ -948,12 +948,13 @@ impl Printer<'_> {
         if kind == 8 {
             return format!("{}::new", self.imports.simple(owner));
         }
-        if captures.len() == 1 && kind != 6 && !name.starts_with("lambda$") {
+        let synthetic_local_lambda = owner == self.class.this_class && name.starts_with("lambda$");
+        if captures.len() == 1 && kind != 6 && !synthetic_local_lambda {
             let receiver = self.expr(&captures[0], 15, false);
             return format!("{receiver}::{name}");
         }
         if captures.is_empty() && matches!(kind, 5 | 6 | 9) {
-            if kind != 6 || !name.starts_with("lambda$") {
+            if kind != 6 || !synthetic_local_lambda {
                 return format!("{}::{name}", self.imports.simple(owner));
             }
         }
