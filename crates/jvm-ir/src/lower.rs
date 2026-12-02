@@ -8,6 +8,7 @@ use jvm_codec::{ClassFile, Constant, CpEntry, MethodInfo};
 
 use crate::decode::Insn;
 use crate::expr::*;
+use std::collections::{HashMap, HashSet};
 
 const STATIC: u16 = 0x0008;
 
@@ -288,11 +289,153 @@ fn pop(stack: &mut Vec<Expr>) -> Expr {
     stack.pop().unwrap_or(Expr::Raw("<stack-underflow>".into()))
 }
 
+fn opcode_local_category(op: u8) -> Option<u8> {
+    Some(match op {
+        21 | 54 | 26..=29 | 59..=62 | 132 => 1,
+        22 | 55 | 30..=33 | 63..=66 => 2,
+        23 | 56 | 34..=37 | 67..=70 => 3,
+        24 | 57 | 38..=41 | 71..=74 => 4,
+        25 | 58 | 42..=45 | 75..=78 => 5,
+        _ => return None,
+    })
+}
+
+fn parameter_slots(method: &MethodInfo) -> HashSet<u16> {
+    let mut result = HashSet::new();
+    let Some(code) = &method.code else {
+        return result;
+    };
+    let _ = code;
+    let mut slot = if method.access & STATIC != 0 { 0 } else { 1 };
+    let bytes = method.descriptor.as_bytes();
+    let mut pos = 1usize;
+    while pos < bytes.len() && bytes[pos] != b')' {
+        let start = pos;
+        while bytes.get(pos) == Some(&b'[') {
+            pos += 1;
+        }
+        if bytes.get(pos) == Some(&b'L') {
+            while pos < bytes.len() && bytes[pos] != b';' {
+                pos += 1;
+            }
+        }
+        pos += 1;
+        let wide = matches!(bytes.get(start), Some(b'J') | Some(b'D'))
+            && !bytes.get(start).is_some_and(|b| *b == b'[');
+        result.insert(slot);
+        slot += if wide { 2 } else { 1 };
+    }
+    result
+}
+
+fn version_key(
+    method: &MethodInfo,
+    insn: &Insn,
+    slot: u16,
+    category: u8,
+    parameters: &HashSet<u16>,
+) -> u16 {
+    if parameters.contains(&slot) {
+        return 0;
+    }
+    let Some(code) = &method.code else {
+        return 30_000 + category as u16;
+    };
+    let pc = insn.offset;
+    let end = insn.offset.saturating_add(insn.size as u16);
+    let mut selected = None;
+    for (index, variable) in code.local_variables.iter().enumerate() {
+        if variable.index != slot || variable.name == "this" {
+            continue;
+        }
+        let variable_end = variable.start_pc.saturating_add(variable.length);
+        let active = pc >= variable.start_pc && pc < variable_end;
+        let initialized_here = (54..=78).contains(&effective_op(insn))
+            && variable.start_pc >= pc
+            && variable.start_pc <= end;
+        if active || initialized_here {
+            match selected {
+                Some((_, previous_start)) if variable.start_pc <= previous_start => {}
+                _ => selected = Some((index, variable.start_pc)),
+            }
+        }
+    }
+    if let Some((index, _)) = selected {
+        let selected_variable = &code.local_variables[index];
+        let canonical = code
+            .local_variables
+            .iter()
+            .position(|variable| {
+                variable.index == slot
+                    && variable.name == selected_variable.name
+                    && variable.descriptor == selected_variable.descriptor
+                    && variable.signature == selected_variable.signature
+            })
+            .unwrap_or(index);
+        if canonical + 1 < 30_000 {
+            return canonical as u16 + 1;
+        }
+    }
+    30_000 + category as u16
+}
+
+fn local_versions(method: &MethodInfo, insns: &[Insn]) -> HashMap<(u16, u16), u16> {
+    let parameters = parameter_slots(method);
+    let mut keys: HashMap<u16, HashSet<u16>> = HashMap::new();
+    for insn in insns {
+        let op = effective_op(insn);
+        let Some(category) = opcode_local_category(op) else {
+            continue;
+        };
+        let slot = if op == 132 {
+            insn.operands.first().copied().unwrap_or(0) as u16
+        } else {
+            local_index(insn)
+        };
+        let key = version_key(method, insn, slot, category, &parameters);
+        keys.entry(slot).or_default().insert(key);
+    }
+    let mut versions = HashMap::new();
+    let mut next = 0x8000u16;
+    for (slot, keys) in keys {
+        if keys.len() <= 1 {
+            continue;
+        }
+        for key in keys {
+            if key == 0 {
+                continue;
+            }
+            versions.insert((slot, key), next);
+            next = next.saturating_add(1);
+            if next == u16::MAX {
+                break;
+            }
+        }
+    }
+    versions
+}
+
+fn versioned_local(method: &MethodInfo, insn: &Insn, versions: &HashMap<(u16, u16), u16>) -> u16 {
+    let op = effective_op(insn);
+    let slot = if op == 132 {
+        insn.operands.first().copied().unwrap_or(0) as u16
+    } else {
+        local_index(insn)
+    };
+    let Some(category) = opcode_local_category(op) else {
+        return slot;
+    };
+    let parameters = parameter_slots(method);
+    let key = version_key(method, insn, slot, category, &parameters);
+    versions.get(&(slot, key)).copied().unwrap_or(slot)
+}
+
 fn transfer(
     class: &ClassFile,
     method: &MethodInfo,
     insn: &Insn,
     stack: &mut Vec<Expr>,
+    versions: &HashMap<(u16, u16), u16>,
 ) -> (Vec<Stmt>, Option<Expr>, Option<Expr>) {
     let op = if insn.op == 196 {
         insn.operands.first().copied().unwrap_or(0) as u8
@@ -311,7 +454,7 @@ fn transfer(
     if exception_handler_start {
         stack.clear();
         if (54..=78).contains(&op) {
-            stack.push(Expr::Local(local_index(insn)));
+            stack.push(Expr::Local(versioned_local(method, insn, versions)));
         }
     }
 
@@ -329,7 +472,7 @@ fn transfer(
         16 => stack.push(Expr::Const(Const::Int(index as i8 as i32))),
         17 => stack.push(Expr::Const(Const::Int(index as i16 as i32))),
         18 | 19 | 20 => stack.push(literal(class, index)),
-        21..=45 => stack.push(Expr::Local(local_index(insn))),
+        21..=45 => stack.push(Expr::Local(versioned_local(method, insn, versions))),
         46..=53 => {
             let index = pop(stack);
             let array = pop(stack);
@@ -342,7 +485,7 @@ fn transfer(
         54..=78 => {
             let value = pop(stack);
             emitted.push(Stmt::Assign {
-                target: AssignTarget::Local(local_index(insn)),
+                target: AssignTarget::Local(versioned_local(method, insn, versions)),
                 value,
             });
         }
@@ -442,7 +585,7 @@ fn transfer(
         }
         132 => {
             emitted.push(Stmt::Increment {
-                local: index,
+                local: versioned_local(method, insn, versions),
                 delta: insn.operands.get(1).copied().unwrap_or(1) as i32,
             });
         }
@@ -784,10 +927,19 @@ fn leaf_value(insns: &[Insn], steps: &[Option<Step>], start: usize, end: usize) 
             return None;
         }
         let step = steps.get(index)?.as_ref()?;
-        if !step.emitted.is_empty() {
-            return None;
+        if step.emitted.is_empty() {
+            value = step.stack_after.last().cloned().or(value);
+            continue;
         }
-        value = step.stack_after.last().cloned().or(value);
+        if step.emitted.len() == 1 {
+            if let Stmt::Increment { local, delta: 1 } = step.emitted[0] {
+                if matches!(&value, Some(Expr::Local(slot)) if *slot == local) {
+                    value = Some(Expr::PostIncrement(local));
+                    continue;
+                }
+            }
+        }
+        return None;
     }
     value
 }
@@ -963,6 +1115,7 @@ pub fn lower(class: &ClassFile, method: &MethodInfo, insns: &[Insn]) -> Vec<Step
         return Vec::new();
     }
 
+    let versions = local_versions(method, insns);
     let edges: Vec<Vec<usize>> = (0..insns.len())
         .map(|index| successors(insns, index, method))
         .collect();
@@ -994,7 +1147,7 @@ pub fn lower(class: &ClassFile, method: &MethodInfo, insns: &[Insn]) -> Vec<Step
         let Some(mut stack) = states[index].clone() else {
             continue;
         };
-        let (emitted, cond, key) = transfer(class, method, &insns[index], &mut stack);
+        let (emitted, cond, key) = transfer(class, method, &insns[index], &mut stack, &versions);
         steps[index] = Some(Step {
             insn: insns[index].clone(),
             cond,

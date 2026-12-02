@@ -1299,6 +1299,7 @@ fn expr_uses_local(expression: &Expr, slot: u16) -> bool {
     match expression {
         Expr::Const(_) | Expr::Raw(_) => false,
         Expr::Local(index) => *index == slot,
+        Expr::PostIncrement(index) => *index == slot,
         Expr::Field { receiver, .. } => receiver
             .as_deref()
             .is_some_and(|receiver| expr_uses_local(receiver, slot)),

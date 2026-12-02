@@ -378,7 +378,9 @@ impl Printer<'_> {
 
         if !self.class.is_record() {
             for field in &self.class.fields {
-                if (field.synthetic && !field.name.starts_with("val$"))
+                if (field.synthetic
+                    && !field.name.starts_with("val$")
+                    && field.name != "$assertionsDisabled")
                     || field.access & 0x4000 != 0
                 {
                     continue;
@@ -684,13 +686,26 @@ impl Printer<'_> {
 
         let mut parameter_parts = match &method.code {
             Some(code) => {
-                let types = method
-                    .signature
-                    .as_deref()
-                    .and_then(|signature| {
-                        render_method_parameter_types(signature, &mut self.imports)
-                    })
-                    .unwrap_or_else(|| descriptor_parts(&method.descriptor, &mut self.imports).0);
+                let anonymous_numeric =
+                    self.class
+                        .this_class
+                        .rsplit_once('$')
+                        .is_some_and(|(_, inner)| {
+                            !inner.is_empty() && inner.bytes().all(|byte| byte.is_ascii_digit())
+                        });
+                let types = if anonymous_numeric && method.name == "<init>" {
+                    descriptor_parts(&method.descriptor, &mut self.imports).0
+                } else {
+                    method
+                        .signature
+                        .as_deref()
+                        .and_then(|signature| {
+                            render_method_parameter_types(signature, &mut self.imports)
+                        })
+                        .unwrap_or_else(|| {
+                            descriptor_parts(&method.descriptor, &mut self.imports).0
+                        })
+                };
                 let mut names = self.parameter_names(&method.descriptor, code, &types);
                 if self.class.is_enum() && method.name == "<init>" && method.signature.is_some() {
                     names = names.into_iter().skip(2).collect();
@@ -813,7 +828,9 @@ impl Printer<'_> {
         for variable in local_infos.clone() {
             self.locals.entry(variable.index).or_insert(variable);
         }
-        self.declared.insert(0);
+        if self.instance {
+            self.declared.insert(0);
+        }
 
         let steps: Vec<Step> = {
             let instructions = match jvm_ir::decode::decode(self.class, &code.bytes) {
@@ -938,6 +955,23 @@ impl Printer<'_> {
                     body,
                 } => {
                     self.prepare_local_declaration(*variable);
+                    if !self.locals.contains_key(variable) {
+                        if let Some(iterable_descriptor) = descriptor_of(iterable, &self.locals) {
+                            if let Some(component) = iterable_descriptor.strip_prefix('[') {
+                                self.locals.insert(
+                                    *variable,
+                                    LocalInfo {
+                                        index: *variable,
+                                        name: format!("var{variable}"),
+                                        descriptor: component.to_string(),
+                                        signature: None,
+                                        start_pc: 0,
+                                        length: 0,
+                                    },
+                                );
+                            }
+                        }
+                    }
                     let ty = self.local_type(*variable);
                     let iterable_text = self.expr(iterable, 0, false);
                     self.declared.insert(*variable);
@@ -1369,6 +1403,7 @@ impl Printer<'_> {
         let (precedence, text) = match expression {
             Expr::Const(constant) => (15, self.constant(constant)),
             Expr::Local(slot) => (15, self.local_name(*slot)),
+            Expr::PostIncrement(slot) => (15, format!("{}++", self.local_name(*slot))),
             Expr::Field {
                 owner,
                 name,
@@ -1598,22 +1633,6 @@ impl Printer<'_> {
                 owner, name, args, ..
             } if owner == "java/lang/String" && name == "valueOf" && args.len() == 1 => {
                 let text = self.expr(&args[0], 15, false);
-                (15, text)
-            }
-            Expr::Invoke { receiver, name, .. }
-                if matches!(
-                    name.as_str(),
-                    "intValue"
-                        | "longValue"
-                        | "doubleValue"
-                        | "floatValue"
-                        | "booleanValue"
-                        | "byteValue"
-                        | "charValue"
-                        | "shortValue"
-                ) && receiver.is_some() =>
-            {
-                let text = self.expr(receiver.as_ref().unwrap(), 15, false);
                 (15, text)
             }
             Expr::Invoke {
@@ -2214,7 +2233,9 @@ fn substitute_locals(expression: &Expr, substitutions: &HashMap<u16, Expr>) -> E
     let sub = |expr: &Expr| substitute_locals(expr, substitutions);
     let boxed = |expr: &Box<Expr>| Box::new(sub(expr));
     match expression {
-        Expr::Const(_) | Expr::Local(_) | Expr::Raw(_) => expression.clone(),
+        Expr::Const(_) | Expr::Local(_) | Expr::PostIncrement(_) | Expr::Raw(_) => {
+            expression.clone()
+        }
         Expr::Field {
             owner,
             name,
@@ -2321,6 +2342,7 @@ fn descriptor_of(expression: &Expr, locals: &HashMap<u16, LocalInfo>) -> Option<
                 .clone()
                 .unwrap_or_else(|| variable.descriptor.clone())
         }
+        Expr::PostIncrement(_) => "I".to_string(),
         Expr::Invoke { desc, .. } => desc.rsplit_once(')')?.1.to_string(),
         Expr::Field { desc, .. } => desc.clone(),
         Expr::ArrayLoad { array, desc, .. } => descriptor_of(array, locals)
@@ -2681,7 +2703,7 @@ fn count_expr(expression: &Expr, needle: &Expr) -> usize {
     let matched = usize::from(expression == needle);
     matched
         + match expression {
-            Expr::Const(_) | Expr::Local(_) | Expr::Raw(_) => 0,
+            Expr::Const(_) | Expr::Local(_) | Expr::PostIncrement(_) | Expr::Raw(_) => 0,
             Expr::Field { receiver, .. } => receiver
                 .as_deref()
                 .map_or(0, |receiver| count_expr(receiver, needle)),
@@ -2756,7 +2778,7 @@ fn replace_expr_once(expression: &mut Expr, needle: &Expr, replacement: &Expr) -
         return true;
     }
     match expression {
-        Expr::Const(_) | Expr::Local(_) | Expr::Raw(_) => false,
+        Expr::Const(_) | Expr::Local(_) | Expr::PostIncrement(_) | Expr::Raw(_) => false,
         Expr::Field { receiver, .. } => receiver
             .as_deref_mut()
             .is_some_and(|receiver| replace_expr_once(receiver, needle, replacement)),

@@ -54,6 +54,7 @@ impl CmpOp {
 pub enum Expr {
     Const(Const),
     Local(u16),
+    PostIncrement(u16),
     Field {
         owner: String,
         name: String,
