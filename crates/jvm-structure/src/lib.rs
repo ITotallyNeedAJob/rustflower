@@ -131,6 +131,8 @@ fn negate(expression: &Expr) -> Expr {
 struct Context<'a> {
     steps: &'a [Step],
     by_offset: HashMap<u16, usize>,
+    /// Exception table, used to rebuild `try`/`catch` in the middle of a body.
+    exceptions: &'a [ExceptionRange],
     /// Join points whose emitted assignment should become a ternary expression.
     patches: HashMap<u16, (u16, Expr)>,
     loop_headers: Vec<u16>,
@@ -162,6 +164,15 @@ impl<'a> Context<'a> {
             guard += 1;
             let Some(step) = self.step(pc) else { break };
             let next_pc = pc.saturating_add(step.insn.size as u16);
+            // A `try` starting here is a region, not a branch: rebuild it before
+            // anything else consumes the protected block.
+            if let Some((node, continuation)) = self.try_region(pc, end) {
+                flush(&mut nodes, &mut pending);
+                nodes.push(node);
+                self.patches.retain(|offset, _| *offset >= continuation);
+                pc = continuation;
+                continue;
+            }
             if let Some((slot, value)) = self.patches.remove(&pc) {
                 pending.push(Stmt::Assign {
                     target: AssignTarget::Local(slot),
@@ -289,6 +300,20 @@ impl<'a> Context<'a> {
 
                     if let Some(goto) = trailing_goto {
                         let goto_target = goto.insn.target.unwrap_or(pc);
+                        // `if (cond) ...; else continue;` -- the fall-through is
+                        // the loop's own back edge, so the conditional is a
+                        // guarded `continue` and not a nested loop.
+                        if goto_target <= pc && goto.insn.offset <= next_pc {
+                            if !self.loop_headers.is_empty() {
+                                nodes.push(make_if(
+                                    condition.clone(),
+                                    vec![Node::Continue],
+                                    Vec::new(),
+                                ));
+                                pc = target;
+                                continue;
+                            }
+                        }
                         if goto_target <= pc {
                             // javac `while (cond) { ... }`: condition at the top,
                             // unconditional branch back at the bottom.
@@ -453,12 +478,57 @@ impl<'a> Context<'a> {
                 cases.sort_by_key(|(key, _)| *key);
                 let default = step.insn.switch_default.unwrap_or(next_pc);
                 let mut targets: Vec<u16> = cases.iter().map(|(_, target)| *target).collect();
+                // Where the switch ends is where its case bodies jump to, not
+                // the end of the enclosing region: javac emits code after the
+                // switch (a trailing `return`, typically) that a `break` skips.
+                // The default target is excluded here because javac routinely
+                // points it *at* that trailing code.
+                let last_case = targets
+                    .iter()
+                    .copied()
+                    .filter(|target| *target < end)
+                    .max()
+                    .unwrap_or(end);
                 targets.push(default);
                 targets.sort_unstable();
                 targets.dedup();
-                targets.push(end.max(default));
+                // The merge point is where the case bodies end up: take the
+                // last branch of each body and pick the target they share.
+                let mut case_starts: Vec<u16> = targets.clone();
+                case_starts.push(default);
+                case_starts.sort_unstable();
+                case_starts.dedup();
+                let mut exits: HashMap<u16, usize> = HashMap::new();
+                for (index, case_start) in case_starts.iter().enumerate() {
+                    let case_limit = case_starts
+                        .get(index + 1)
+                        .copied()
+                        .unwrap_or(end)
+                        .min(end);
+                    let last_branch = self
+                        .steps
+                        .iter()
+                        .filter(|candidate| candidate.insn.offset >= *case_start)
+                        .filter(|candidate| candidate.insn.offset < case_limit)
+                        .filter(|candidate| {
+                            is_goto(effective_op(candidate)) || candidate.cond.is_some()
+                        })
+                        .max_by_key(|candidate| candidate.insn.offset);
+                    if let Some(target) = last_branch.and_then(|candidate| candidate.insn.target) {
+                        if target > last_case && target <= end {
+                            *exits.entry(target).or_default() += 1;
+                        }
+                    }
+                }
+                let merge = exits
+                    .into_iter()
+                    .max_by_key(|(target, count)| (*count, std::cmp::Reverse(*target)))
+                    .map(|(target, _)| target)
+                    .unwrap_or(end);
+                targets.push(merge.max(default));
 
                 let mut structured_cases = Vec::new();
+                let mut switch_end = 0u16;
                 let mut case_index = 0usize;
                 while case_index < cases.len() {
                     let target = cases[case_index].1;
@@ -466,7 +536,7 @@ impl<'a> Context<'a> {
                         .iter()
                         .copied()
                         .find(|candidate| *candidate > target)
-                        .unwrap_or(end);
+                        .unwrap_or(merge);
                     let mut keys = vec![cases[case_index].0];
                     let mut next = case_index + 1;
                     while next < cases.len() && cases[next].1 == target {
@@ -474,20 +544,48 @@ impl<'a> Context<'a> {
                         next += 1;
                     }
                     structured_cases.push((keys, self.build(target, case_end, depth + 1)));
+                    switch_end = switch_end.max(case_end);
                     case_index = next;
                 }
-                let default_end = targets
+                // javac often points the default target straight at the code
+                // after the switch. In that case the default body is *empty*
+                // and control simply falls into that trailing code, which is
+                // emitted once after the switch rather than duplicated.
+                let next_target = targets
                     .iter()
                     .copied()
                     .find(|candidate| *candidate > default)
                     .unwrap_or(end);
+                let default_end = if merge == default {
+                    merge
+                } else if merge > default {
+                    next_target.min(merge)
+                } else {
+                    next_target
+                };
                 let default_body = self.build(default, default_end, depth + 1);
                 nodes.push(Node::Switch {
                     key: step.key.clone().unwrap_or(Expr::Raw("null".into())),
                     cases: structured_cases,
                     default: default_body,
                 });
-                break;
+                // Code after the switch is the merge point of all the case
+                // bodies, not unreachable: `break` here dropped the method's
+                // trailing `return`.  javac often makes that tail *be* the
+                // default body (it jumps straight to the shared `return`), in
+                // which case it still has to be emitted after the switch for
+                // the cases that `break` out of it.
+                let switch_end = if merge > step.insn.offset && merge <= end && merge >= default_end
+                {
+                    merge
+                } else {
+                    switch_end.max(default_end)
+                };
+                if switch_end <= pc {
+                    break;
+                }
+                pc = switch_end;
+                continue;
             }
 
             if is_terminator(op)
@@ -508,6 +606,96 @@ impl<'a> Context<'a> {
 
         flush(&mut nodes, &mut pending);
         nodes
+    }
+}
+
+impl Context<'_> {
+    /// Rebuild `try { ... } catch (E e) { ... }` from the exception table.
+    ///
+    /// javac lays a mid-method try out as
+    ///
+    /// ```text
+    /// protected:            <- [start_pc, end_pc)
+    ///     ...
+    /// end_pc: goto cont     <- skip the handlers
+    /// handler_0: ...        <- [handler_pc, cont)
+    /// cont: ...
+    /// ```
+    ///
+    /// Several handlers may share one protected range (one clause each). The
+    /// previously supported shape only matched a try that covers the whole
+    /// method and whose handler runs to the end, which real code rarely does.
+    fn try_region(&mut self, start: u16, end: u16) -> Option<(Node, u16)> {
+        let mut ranges: Vec<&ExceptionRange> = self
+            .exceptions
+            .iter()
+            .filter(|range| range.start_pc == start && range.catch_type.is_some())
+            .collect();
+        if ranges.is_empty() {
+            return None;
+        }
+        ranges.sort_by_key(|range| range.handler_pc);
+        let protected_end = ranges[0].end_pc;
+        if ranges.iter().any(|range| range.end_pc != protected_end) {
+            return None;
+        }
+        if protected_end > end {
+            return None;
+        }
+
+        // The protected block must be followed by an unconditional jump past the
+        // handlers; that jump names the continuation both arms resume at.
+        let boundary = self.step(protected_end)?;
+        if !is_goto(effective_op(boundary)) {
+            return None;
+        }
+        let continuation = boundary.insn.target?;
+        if continuation <= protected_end || continuation > end {
+            return None;
+        }
+
+        // Each handler opens with `astore <slot>`; that store names the catch
+        // parameter and its size gives the body's real start.
+        let mut handlers: Vec<(u16, u16, Option<String>, u16)> = Vec::new();
+        for (index, range) in ranges.iter().enumerate() {
+            let store = self.step(range.handler_pc)?;
+            let variable = store.emitted.iter().find_map(|statement| match statement {
+                Stmt::Assign {
+                    target: AssignTarget::Local(slot),
+                    ..
+                } => Some(*slot),
+                _ => None,
+            })?;
+            let handler_start = range.handler_pc.saturating_add(store.insn.size as u16);
+            let handler_end = match ranges.get(index + 1) {
+                Some(next) => next.handler_pc,
+                None => continuation,
+            };
+            if handler_end <= handler_start || handler_end > continuation {
+                return None;
+            }
+            handlers.push((handler_start, handler_end, range.catch_type.clone(), variable));
+        }
+
+        let mut catches = Vec::new();
+        for (handler_start, handler_end, catch_type, variable) in handlers {
+            let body = self.build(handler_start, handler_end, 1);
+            catches.push(CatchClause {
+                catch_type,
+                variable,
+                body,
+            });
+        }
+
+        let protected = self.build(start, protected_end, 1);
+        Some((
+            Node::TryCatch {
+                body: protected,
+                catches,
+                finally_body: Vec::new(),
+            },
+            continuation,
+        ))
     }
 }
 
@@ -594,6 +782,15 @@ fn flush(nodes: &mut Vec<Node>, pending: &mut Vec<Stmt>) {
 }
 
 pub fn structure(steps: &[Step], locals: &[LocalInfo], code_length: u16) -> Vec<Node> {
+    structure_inner(steps, locals, code_length, &[])
+}
+
+fn structure_inner(
+    steps: &[Step],
+    locals: &[LocalInfo],
+    code_length: u16,
+    exceptions: &[ExceptionRange],
+) -> Vec<Node> {
     let by_offset = steps
         .iter()
         .enumerate()
@@ -602,6 +799,7 @@ pub fn structure(steps: &[Step], locals: &[LocalInfo], code_length: u16) -> Vec<
     let mut context = Context {
         steps,
         by_offset,
+        exceptions,
         patches: HashMap::new(),
         loop_headers: Vec::new(),
     };
@@ -630,7 +828,7 @@ pub fn structure_with_exceptions(
         collapse_return_ternaries(&mut nodes);
         return nodes;
     }
-    structure(steps, locals, code_length)
+    structure_inner(steps, locals, code_length, exceptions)
 }
 
 fn simple_try_catch(
@@ -700,6 +898,7 @@ fn simple_try_catch(
     let mut context = Context {
         steps,
         by_offset,
+        exceptions: &[],
         patches: HashMap::new(),
         loop_headers: Vec::new(),
     };
@@ -817,6 +1016,7 @@ fn simple_try_finally(
     let mut context = Context {
         steps,
         by_offset,
+        exceptions: &[],
         patches: HashMap::new(),
         loop_headers: Vec::new(),
     };
@@ -1371,6 +1571,106 @@ fn node_overwrites_local(node: &Node, slot: u16) -> bool {
 
 fn nodes_assign_local(nodes: &[Node], slot: u16) -> bool {
     nodes.iter().any(|node| node_assigns_local(node, slot))
+}
+
+/// Slots whose declaration must be hoisted out of a `try` block.
+///
+/// A local assigned inside `try { ... }` is printed as a declaration of that
+/// block, but javac's scope for it is the whole method: when a handler is the
+/// only path that skips the assignment, the code after the `try` still reads
+/// it.  Declaring those outside keeps the output compiling.
+pub fn try_scoped_declarations(nodes: &[Node]) -> Vec<u16> {
+    let mut slots = std::collections::HashSet::new();
+    collect_try_assigned_slots(nodes, &mut slots);
+    let mut result: Vec<u16> = slots
+        .into_iter()
+        .filter(|slot| nodes_use_local(nodes, *slot))
+        .collect();
+    result.sort_unstable();
+    result
+}
+
+fn collect_try_assigned_slots(nodes: &[Node], slots: &mut std::collections::HashSet<u16>) {
+    for node in nodes {
+        match node {
+            Node::TryCatch {
+                body,
+                catches,
+                finally_body,
+            } => {
+                collect_assigned_slots(body, slots);
+                for catch in catches {
+                    collect_assigned_slots(&catch.body, slots);
+                }
+                collect_assigned_slots(finally_body, slots);
+            }
+            Node::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                collect_try_assigned_slots(then_body, slots);
+                collect_try_assigned_slots(else_body, slots);
+            }
+            Node::While { body, .. } | Node::ForEach { body, .. } => {
+                collect_try_assigned_slots(body, slots);
+            }
+            Node::Switch { cases, default, .. } => {
+                for (_, body) in cases {
+                    collect_try_assigned_slots(body, slots);
+                }
+                collect_try_assigned_slots(default, slots);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_assigned_slots(nodes: &[Node], slots: &mut std::collections::HashSet<u16>) {
+    for node in nodes {
+        match node {
+            Node::Simple(statements) => {
+                for statement in statements {
+                    if let Stmt::Assign {
+                        target: AssignTarget::Local(slot),
+                        ..
+                    } = statement
+                    {
+                        slots.insert(*slot);
+                    }
+                }
+            }
+            Node::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                collect_assigned_slots(then_body, slots);
+                collect_assigned_slots(else_body, slots);
+            }
+            Node::While { body, .. } | Node::ForEach { body, .. } => {
+                collect_assigned_slots(body, slots);
+            }
+            Node::Switch { cases, default, .. } => {
+                for (_, body) in cases {
+                    collect_assigned_slots(body, slots);
+                }
+                collect_assigned_slots(default, slots);
+            }
+            Node::TryCatch {
+                body,
+                catches,
+                finally_body,
+            } => {
+                collect_assigned_slots(body, slots);
+                for catch in catches {
+                    collect_assigned_slots(&catch.body, slots);
+                }
+                collect_assigned_slots(finally_body, slots);
+            }
+            _ => {}
+        }
+    }
 }
 
 fn node_assigns_local(node: &Node, slot: u16) -> bool {

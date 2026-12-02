@@ -950,7 +950,16 @@ impl Printer<'_> {
         strip_trailing_return(&mut nodes);
 
         out.push_str(" {\n");
-        let hoisted = joined_assignment_slots(&nodes);
+        let mut hoisted = joined_assignment_slots(&nodes);
+        // A local whose first assignment happens inside a `try` block is a
+        // declaration *of that block* as printed, but the original may use it
+        // after the handler ran, so declare it outside instead.
+        for slot in jvm_structure::try_scoped_declarations(&nodes) {
+            if !hoisted.contains(&slot) {
+                hoisted.push(slot);
+            }
+        }
+        hoisted.sort_unstable();
         for slot in hoisted {
             if self.declared.contains(&slot) {
                 continue;
@@ -1934,15 +1943,26 @@ impl Printer<'_> {
         if matches!(value, Expr::Cast { .. } | Expr::Const(_)) {
             return value;
         }
-        let Some(descriptor) = descriptor_of(&value, &self.locals) else {
-            return value;
+        // A ternary has no descriptor of its own: javac types it from the
+        // assignment context, which is exactly what was lost. When the branch
+        // values disagree with a generic return type, re-state the cast.
+        let ternary = matches!(value, Expr::Ternary { .. });
+        let expression_raw = match descriptor_of(&value, &self.locals) {
+            Some(descriptor) => raw_type(&render_signature(&descriptor, &mut Imports::new(""))),
+            None if ternary => String::new(),
+            None => return value,
         };
-        let expression_raw = raw_type(&render_signature(&descriptor, &mut Imports::new("")));
-        if expression_raw.is_empty()
-            || expression_raw == target_raw
-            || expression_raw == "Object"
-            || target_raw == "Object"
+        // A ternary's branches only share the erasure; the type arguments that
+        // make it `Class<T>` rather than `Class<? extends Object>` came from the
+        // assignment context, so re-state them.
+        if (!ternary || !target.contains('<'))
+            && (expression_raw == target_raw
+                || expression_raw == "Object"
+                || target_raw == "Object")
         {
+            return value;
+        }
+        if target_raw == "Object" {
             return value;
         }
         Expr::Cast {
