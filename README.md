@@ -2,9 +2,10 @@
 
 A Rust Java decompiler with a built-in **signature sanitizer**.
 
-Status: **in progress**. The class file reader, bytecode decoder, expression
-lowering, control-flow structuring, and Java printer are implemented, as are
-the descriptor/signature grammar, erasure checks, and signature analyzer.
+Status: **in progress**. The class file reader, bytecode decoder, CFG-aware
+expression lowering, control-flow structuring, and Java printer are
+implemented, as are the descriptor/signature grammar, erasure checks, and
+signature analyzer.
 `rustflower decompile testapp/build/classes/java/main --out <dir>` produces
 source for the `testapp` corpus that recompiles with javac and behaves like the
 original classes. Known gaps: generic types are recovered conservatively (some
@@ -12,8 +13,10 @@ casts stay raw/unchecked), compiler-generated iterator temporaries are kept as
 local variables, and `try`/`catch`/`finally` reconstruction and the clean CLI
 policy are still to come.
 
-is it vibecoded:Yes
-why?:because im not a rust developer and im mostly tired of vineflower taking insanely long on large project
+`testapp/` is a Gradle 9 / Java 21 project whose classes are rich in generic
+metadata. Its `poison` task writes deliberately corrupted copies into
+`build/poisoned`, and `smokePoisoned` confirms those classes still run — the JVM
+ignores `Signature`, so repair cannot change runtime semantics.
 
 ## Goals
 
@@ -41,6 +44,40 @@ why?:because im not a rust developer and im mostly tired of vineflower taking in
 `reference/vineflower` is a local, read-only reference checkout. See
 [REFERENCE.md](REFERENCE.md) before using it.
 
+## Corpus check
+
+`tools/verify_corpus.sh` decompiles a jar and compiles **every emitted file on
+its own** against the original jar, which is the strict version of the
+"output recompiles" bar:
+
+```bash
+JAVA_HOME=/path/to/jdk21 tools/verify_corpus.sh commons-lang3-3.13.0.jar
+```
+
+Current result on `org.apache.commons:commons-lang3:3.13.0` (242 source files,
+one per top-level class, nested classes included in their enclosing file):
+
+| Revision | Files | Fully compiling | javac errors |
+|---|---|---|---|
+| `main` before the CFG/printing work | 242 | 76 | 2448 |
+| CFG lowering branch | 242 | 150 | 459 |
+| `main` now | 242 | **186** | **175** |
+
+Remaining known gaps, in rough order of impact:
+
+1. Multi-block conditional values. A `boolean`/ternary value whose branches
+   span basic blocks (e.g. `ch < 32 || ch > 126`) can collapse into an empty
+   `if` and lose the `return`/store entirely — this is what makes
+   `SystemUtils` and parts of `CharUtils` fail, and it is the single largest
+   remaining defect.
+2. `try`/`catch`/`finally` reconstruction: checked exceptions thrown by
+   re-emitted calls are not always re-caught, so methods report
+   "unreported exception ... must be caught or declared to be thrown".
+3. Generic inference at call sites: some reconstructions need explicit type
+   witnesses (`cannot infer type arguments`).
+4. A few hostile shapes (`generated constructor for an anonymous class that also
+   captures locals`) still print an incomplete parameter list.
+
 ## Build
 
 ```powershell
@@ -49,7 +86,7 @@ cargo build --workspace
 
 ## License
 
-Apache License 2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).(i wanted to use GNU GPL 3.0 but ig i cant
+Apache License 2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
 
 ## Contributing
 
