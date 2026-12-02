@@ -120,18 +120,23 @@ fn decompile(input: &Path, _mode: Mode, out: &Path) -> Result<()> {
     let mut children: HashMap<usize, Vec<usize>> = HashMap::new();
     let mut is_child = HashSet::new();
     for (index, class) in classes.iter().enumerate() {
-        let inferred_outer = class
-            .this_class
-            .rsplit_once('$')
-            .filter(|(_, inner)| {
-                !inner.is_empty() && inner.bytes().all(|byte| byte.is_ascii_digit())
-            })
-            .map(|(outer, _)| outer.to_string())
-            .filter(|outer| {
-                by_name
-                    .get(outer)
-                    .is_some_and(|outer_index| classes[*outer_index].is_enum())
-            });
+        // `outer_class_info_index` is legally 0 for anonymous and local
+        // classes, and enum constant bodies are only one source of those.
+        // Fall back to the longest `Outer$...` prefix that names a class we are
+        // decompiling, so every nesting level ends up inside its own file
+        // instead of being written as an uncompilable `Outer$1.java`.
+        let inferred_outer = {
+            let mut candidate = class.this_class.as_str();
+            let mut found = None;
+            while let Some((prefix, inner)) = candidate.rsplit_once('$') {
+                if !inner.is_empty() && by_name.contains_key(prefix) {
+                    found = Some(prefix.to_string());
+                    break;
+                }
+                candidate = prefix;
+            }
+            found
+        };
         let outer = outer_of.get(&class.this_class).or(inferred_outer.as_ref());
         if let Some(outer) = outer {
             if let Some(&outer_index) = by_name.get(outer) {
@@ -148,6 +153,11 @@ fn decompile(input: &Path, _mode: Mode, out: &Path) -> Result<()> {
             continue;
         }
         let class = &classes[index];
+        // `module-info` has no class-body form that javac will accept from this
+        // printer, and emitting one file per module is not useful.
+        if class.this_class.rsplit('/').next() == Some("module-info") {
+            continue;
+        }
         let mut nested: HashMap<String, Vec<&ClassFile>> = HashMap::new();
         for (outer, indices) in &children {
             nested.insert(
