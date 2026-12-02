@@ -12,7 +12,6 @@ pub struct Imports {
     names: BTreeMap<String, String>,
 }
 
-
 fn anonymous_source_name(outer: &str, inner: &str) -> Option<String> {
     if !inner.is_empty() && inner.bytes().all(|byte| byte.is_ascii_digit()) {
         let outer = outer.replace('$', "");
@@ -25,7 +24,7 @@ fn anonymous_source_name(outer: &str, inner: &str) -> Option<String> {
 impl Imports {
     pub fn new(current_package: &str) -> Self {
         Self {
-            current_package: current_package.to_string(),
+            current_package: current_package.replace('.', "/"),
             names: BTreeMap::new(),
         }
     }
@@ -45,8 +44,12 @@ impl Imports {
             };
             return format!("{}{}", base, "[]".repeat(dimensions));
         }
-        if internal.starts_with("java/lang/") {
-            return internal.rsplit('/').next().unwrap_or(&internal).to_string();
+        if internal.rsplit_once('/').map(|(package, _)| package) == Some("java/lang") {
+            return internal
+                .rsplit('/')
+                .next()
+                .unwrap_or(&internal)
+                .replace('$', ".");
         }
 
         let (package, tail) = match internal.rsplit_once('/') {
@@ -58,7 +61,9 @@ impl Imports {
             if let Some(anonymous) = anonymous_source_name(outer, inner) {
                 if package != self.current_package && !package.is_empty() {
                     let source_name = format!("{}.{}", package.replace('/', "."), anonymous);
-                    self.names.entry(source_name).or_insert_with(|| anonymous.clone());
+                    self.names
+                        .entry(source_name)
+                        .or_insert_with(|| anonymous.clone());
                 }
                 return anonymous;
             }
