@@ -108,7 +108,7 @@ fn print_class_with(
     let kind = if class.is_record() {
         "record"
     } else if class.is_interface() {
-        "interface"
+        if class.access & 0x2000 != 0 { "@interface" } else { "interface" }
     } else if class.is_enum() {
         "enum"
     } else {
@@ -211,7 +211,7 @@ fn print_class_with(
         }
     }
 
-    if !interfaces.is_empty() {
+    if !interfaces.is_empty() && class.access & 0x2000 == 0 {
         let rendered = interfaces
             .iter()
             .map(|interface| {
