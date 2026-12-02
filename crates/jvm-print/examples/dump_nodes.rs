@@ -14,10 +14,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let wanted = args.next().expect("method name");
     let bytes = fs::read(&path)?;
     let class: ClassFile = jvm_codec::parse(&bytes, Strictness::Lenient)?;
+    // Accept `name` or `name(descriptor-prefix)` so overloads can be reached.
+    let (wanted_name, wanted_desc) = match wanted.split_once('(') {
+        Some((name, rest)) => (name.to_string(), Some(format!("({rest}"))),
+        None => (wanted.clone(), None),
+    };
     let method = class
         .methods
         .iter()
-        .find(|method| method.name == wanted)
+        .find(|method| {
+            method.name == wanted_name
+                && wanted_desc
+                    .as_ref()
+                    .is_none_or(|desc| method.descriptor.starts_with(desc))
+        })
         .ok_or("method not found")?
         .clone();
     let Some(code) = &method.code else {
