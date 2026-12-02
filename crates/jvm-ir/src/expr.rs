@@ -110,6 +110,7 @@ pub enum Expr {
         owner: String,
         name: String,
         desc: String,
+        sam_desc: String,
         kind: u8,
         captures: Vec<Expr>,
     },

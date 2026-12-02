@@ -15,6 +15,13 @@ const INDENT: &str = "   ";
 
 pub fn print_class(class: &ClassFile, children: &[&ClassFile], nested: bool) -> String {
     let package = package_of(class);
+    if class.this_class.rsplit('/').next() == Some("package-info") {
+        return if package.is_empty() {
+            String::new()
+        } else {
+            format!("package {package};\n")
+        };
+    }
     let mut imports = Imports::new(&package);
     print_class_with(class, children, nested, &mut imports)
 }
@@ -63,12 +70,15 @@ fn print_class_with(
         class,
         imports,
         package,
-        simple_name: class
-            .this_class
-            .rsplit(['/', '$'])
-            .next()
-            .unwrap_or("Class")
-            .to_string(),
+        simple_name: {
+            let tail = class.this_class.rsplit('/').next().unwrap_or("Class");
+            match tail.rsplit_once('$') {
+                Some((outer, inner)) if !inner.is_empty() && inner.bytes().all(|byte| byte.is_ascii_digit()) => {
+                    format!("{}Anonymous{}", outer.replace('$', ""), inner)
+                }
+                _ => tail.to_string(),
+            }
+        },
         locals: HashMap::new(),
         local_variants: HashMap::new(),
         local_variant_cursor: HashMap::new(),
@@ -190,7 +200,7 @@ fn print_class_with(
             )
         });
 
-    if !class.is_interface() && !class.is_record() {
+    if !class.is_interface() && !class.is_record() && !class.is_enum() {
         let rendered = if superclass.starts_with('/') || superclass.contains('/') {
             render_descriptor(&format!("L{superclass};"), &mut printer.imports)
         } else {
@@ -231,6 +241,27 @@ fn print_class_with(
         }
     }
 
+    if class.is_enum() {
+        let mut constants = Vec::new();
+        for field in class.fields.iter().filter(|field| field.access & 0x4000 != 0) {
+            let initializer_args = match printer.field_initializers.get(&field.name) {
+                Some(Expr::New { args, .. }) if args.len() >= 2 => args[2..].to_vec(),
+                _ => Vec::new(),
+            };
+            let arguments = initializer_args
+                .iter()
+                .map(|argument| printer.expr(argument, 0, false))
+                .collect::<Vec<_>>()
+                .join(", ");
+            constants.push(format!("{}{}({})", INDENT, field.name, arguments));
+        }
+        if !constants.is_empty() {
+            let mut constant_block = constants.join(",\n");
+            constant_block.push_str(if body.trim().is_empty() { "\n" } else { ";\n\n" });
+            body.insert_str(0, &constant_block);
+        }
+    }
+
     out.push_str(&header);
     out.push_str(" {\n");
     out.push_str(&body);
@@ -262,7 +293,7 @@ impl Printer<'_> {
 
         if !self.class.is_record() {
             for field in &self.class.fields {
-                if field.synthetic {
+                if field.synthetic || field.access & 0x4000 != 0 {
                     continue;
                 }
                 out.push_str(&self.print_field(field, indent));
@@ -520,7 +551,25 @@ impl Printer<'_> {
                     .collect::<Vec<_>>()
                     .join(", ")
             }
-            None => raw_parameters,
+            None => {
+                let types = method
+                    .signature
+                    .as_deref()
+                    .and_then(|signature| {
+                        render_method_parameter_types(signature, &mut self.imports)
+                    })
+                    .unwrap_or_else(|| descriptor_parts(&method.descriptor, &mut self.imports).0);
+                if types.is_empty() {
+                    raw_parameters
+                } else {
+                    types
+                        .iter()
+                        .enumerate()
+                        .map(|(index, ty)| format!("{ty} arg{index}"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                }
+            }
         };
 
         if method.name == "<init>" {
@@ -944,7 +993,7 @@ impl Printer<'_> {
         kind: u8,
         captures: &[Expr],
     ) -> String {
-        let unsupported = || format!("<lambda {name}>");
+        let unsupported = || "null".to_string();
         if kind == 8 {
             return format!("{}::new", self.imports.simple(owner));
         }
@@ -1273,6 +1322,7 @@ impl Printer<'_> {
                 desc,
                 kind,
                 captures,
+                ..
             } => (1, self.lambda(owner, name, desc, *kind, captures)),
             Expr::Raw(text) => (15, text.clone()),
         };
@@ -1560,12 +1610,14 @@ fn substitute_locals(expression: &Expr, substitutions: &HashMap<u16, Expr>) -> E
             owner,
             name,
             desc,
+            sam_desc,
             kind,
             captures,
         } => Expr::Lambda {
             owner: owner.clone(),
             name: name.clone(),
             desc: desc.clone(),
+            sam_desc: sam_desc.clone(),
             kind: *kind,
             captures: captures.iter().map(sub).collect(),
         },
@@ -1619,7 +1671,8 @@ fn descriptor_of(expression: &Expr, locals: &HashMap<u16, LocalInfo>) -> Option<
         Expr::Truthy(inner) | Expr::Neg(inner) | Expr::BitNot(inner) => {
             descriptor_of(inner, locals)?
         }
-        Expr::Lambda { .. } | Expr::Raw(_) => return None,
+        Expr::Lambda { sam_desc, .. } => sam_desc.rsplit_once(')')?.1.to_string(),
+        Expr::Raw(_) => return None,
     })
 }
 

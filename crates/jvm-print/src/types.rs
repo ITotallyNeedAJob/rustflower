@@ -12,6 +12,16 @@ pub struct Imports {
     names: BTreeMap<String, String>,
 }
 
+
+fn anonymous_source_name(outer: &str, inner: &str) -> Option<String> {
+    if !inner.is_empty() && inner.bytes().all(|byte| byte.is_ascii_digit()) {
+        let outer = outer.replace('$', "");
+        Some(format!("{outer}Anonymous{inner}"))
+    } else {
+        None
+    }
+}
+
 impl Imports {
     pub fn new(current_package: &str) -> Self {
         Self {
@@ -45,6 +55,13 @@ impl Imports {
         };
 
         if let Some((outer, inner)) = tail.rsplit_once('$') {
+            if let Some(anonymous) = anonymous_source_name(outer, inner) {
+                if package != self.current_package && !package.is_empty() {
+                    let source_name = format!("{}.{}", package.replace('/', "."), anonymous);
+                    self.names.entry(source_name).or_insert_with(|| anonymous.clone());
+                }
+                return anonymous;
+            }
             let outer_internal = if package.is_empty() {
                 outer.to_string()
             } else {

@@ -244,7 +244,7 @@ fn concat_expression(
     Some(result)
 }
 
-fn lambda_expression(class: &ClassFile, bootstrap_index: u16, captures: Vec<Expr>) -> Option<Expr> {
+fn lambda_expression(class: &ClassFile, bootstrap_index: u16, sam_desc: &str, captures: Vec<Expr>) -> Option<Expr> {
     let bootstrap = class.bootstrap_methods.get(bootstrap_index as usize)?;
     let CpEntry::MethodHandle(_, reference) = class.constant_pool.get(bootstrap.method_ref).ok()?
     else {
@@ -272,6 +272,7 @@ fn lambda_expression(class: &ClassFile, bootstrap_index: u16, captures: Vec<Expr
         owner,
         name,
         desc,
+        sam_desc: sam_desc.to_string(),
         kind: *kind,
         captures,
     })
@@ -296,6 +297,14 @@ pub fn lower(class: &ClassFile, method: &MethodInfo, insns: &[Insn]) -> Vec<Step
         let mut emitted = Vec::new();
         let mut cond = None;
         let mut key = None;
+        let exception_handler_start = method.code.as_ref().is_some_and(|code| {
+            code.exception_table
+                .iter()
+                .any(|handler| handler.handler_pc == insn.offset)
+        });
+        if exception_handler_start {
+            stack.clear();
+        }
 
         match op {
             0 => {}
@@ -323,10 +332,12 @@ pub fn lower(class: &ClassFile, method: &MethodInfo, insns: &[Insn]) -> Vec<Step
             }
             54..=78 => {
                 let value = pop(&mut stack);
-                emitted.push(Stmt::Assign {
-                    target: AssignTarget::Local(local_index(insn)),
-                    value,
-                });
+                if !exception_handler_start {
+                    emitted.push(Stmt::Assign {
+                        target: AssignTarget::Local(local_index(insn)),
+                        value,
+                    });
+                }
             }
             79..=86 => {
                 let value = pop(&mut stack);
@@ -564,7 +575,7 @@ pub fn lower(class: &ClassFile, method: &MethodInfo, insns: &[Insn]) -> Vec<Step
 
                 let expression = if let Some(bootstrap) = bootstrap {
                     concat_expression(class, bootstrap, args.clone())
-                        .or_else(|| lambda_expression(class, bootstrap, args.clone()))
+                        .or_else(|| lambda_expression(class, bootstrap, &desc, args.clone()))
                         .unwrap_or_else(|| Expr::Invoke {
                             owner: owner.clone(),
                             name: name.clone(),
