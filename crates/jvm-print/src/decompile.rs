@@ -538,6 +538,9 @@ impl Printer<'_> {
                 })
                 .map(|variable| variable.name.clone())
                 .unwrap_or_else(|| format!("arg{index}"));
+            let variable_info = code.local_variables.iter().find(|variable| {
+                variable.index == slot && variable.start_pc == 0 && variable.name != "this"
+            });
             self.locals.entry(slot).or_insert_with(|| LocalInfo {
                 index: slot,
                 name: name.clone(),
@@ -545,7 +548,7 @@ impl Printer<'_> {
                     .get(index)
                     .cloned()
                     .unwrap_or_else(|| "Ljava/lang/Object;".to_string()),
-                signature: None,
+                signature: variable_info.and_then(|variable| variable.signature.clone()),
                 start_pc: 0,
                 length: 0,
             });
@@ -618,6 +621,31 @@ impl Printer<'_> {
                 let instructions =
                     jvm_ir::decode::decode(self.class, &code.bytes).unwrap_or_default();
                 let steps = jvm_ir::lower::lower(self.class, method, &instructions);
+                if let Ok(instructions) = jvm_ir::decode::decode(self.class, &code.bytes) {
+                    for ((slot, key), encoded) in
+                        jvm_ir::lower::local_versions(method, &instructions)
+                    {
+                        if key > 0 && key < 30_000 {
+                            if let Some(variable) = code
+                                .local_variables
+                                .get((key - 1) as usize)
+                                .filter(|variable| variable.index == slot)
+                            {
+                                self.locals.insert(
+                                    encoded,
+                                    LocalInfo {
+                                        index: encoded,
+                                        name: variable.name.clone(),
+                                        descriptor: variable.descriptor.clone(),
+                                        signature: variable.signature.clone(),
+                                        start_pc: variable.start_pc,
+                                        length: variable.length,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                }
                 let exception_ranges = code
                     .exception_table
                     .iter()
@@ -921,21 +949,30 @@ impl Printer<'_> {
                         },
                         None => self.expr(condition, 0, false),
                     };
-                    out.push_str(&format!(
-                        "{}if ({condition_text}) {{\n",
-                        INDENT.repeat(indent)
-                    ));
-                    if let Some((slot, _)) = pattern {
-                        self.prepare_local_declaration(*slot);
-                        self.declared.insert(*slot);
-                    }
-                    self.print_scoped_nodes(then_body, out, indent + 1);
-                    if else_body.is_empty() {
-                        out.push_str(&format!("{}}}\n", INDENT.repeat(indent)));
+                    if let Expr::Const(IConst::Bool(constant)) = condition {
+                        // zkm-style pinned guards: emit only the reachable arm.
+                        if *constant {
+                            self.print_scoped_nodes(then_body, out, indent);
+                        } else {
+                            self.print_scoped_nodes(else_body, out, indent);
+                        }
                     } else {
-                        out.push_str(&format!("{}}} else {{\n", INDENT.repeat(indent)));
-                        self.print_scoped_nodes(else_body, out, indent + 1);
-                        out.push_str(&format!("{}}}\n", INDENT.repeat(indent)));
+                        out.push_str(&format!(
+                            "{}if ({condition_text}) {{\n",
+                            INDENT.repeat(indent)
+                        ));
+                        if let Some((slot, _)) = pattern {
+                            self.prepare_local_declaration(*slot);
+                            self.declared.insert(*slot);
+                        }
+                        self.print_scoped_nodes(then_body, out, indent + 1);
+                        if else_body.is_empty() {
+                            out.push_str(&format!("{}}}\n", INDENT.repeat(indent)));
+                        } else {
+                            out.push_str(&format!("{}}} else {{\n", INDENT.repeat(indent)));
+                            self.print_scoped_nodes(else_body, out, indent + 1);
+                            out.push_str(&format!("{}}}\n", INDENT.repeat(indent)));
+                        }
                     }
                 }
                 Node::While { condition, body } => {
@@ -1194,14 +1231,39 @@ impl Printer<'_> {
             Stmt::Return(value) => match value {
                 Some(value) => {
                     let value = coerce_for_descriptor(value, &self.method_return);
-                    let value = adapt_return_cast(value, &self.method_return);
+                    let value = adapt_return_cast(
+                        value,
+                        &self.method_return,
+                        self.is_type_variable(&raw_type(&self.method_return)),
+                    );
                     let text = self.expr(&value, 0, false);
                     out.push_str(&format!("{padding}return {text};\n"));
                 }
                 None => out.push_str(&format!("{padding}return;\n")),
             },
             Stmt::Throw(value) => {
-                let text = self.expr(value, 0, false);
+                let needs_throwable_cast = match value {
+                    Expr::Local(slot) => self
+                        .locals
+                        .get(slot)
+                        .map(|local| {
+                            let ty = local.signature.as_ref().unwrap_or(&local.descriptor);
+                            !ty.contains("Throwable")
+                                && !ty.contains("Exception")
+                                && !ty.contains("Error")
+                        })
+                        .unwrap_or(true),
+                    _ => false,
+                };
+                let value = if needs_throwable_cast {
+                    Expr::Cast {
+                        expr: Box::new(value.clone()),
+                        ty: "java/lang/Throwable".to_string(),
+                    }
+                } else {
+                    value.clone()
+                };
+                let text = self.expr(&value, 0, false);
                 out.push_str(&format!("{padding}throw {text};\n"));
             }
             Stmt::MonitorEnter(_) | Stmt::MonitorExit(_) => {}
@@ -1622,15 +1684,6 @@ impl Printer<'_> {
             }
             Expr::Invoke {
                 owner, name, args, ..
-            } if owner == "java/lang/Integer"
-                && name == "valueOf"
-                && matches!(args.first(), Some(Expr::Const(IConst::Int(_)))) =>
-            {
-                let text = self.expr(&args[0], 15, false);
-                (15, text)
-            }
-            Expr::Invoke {
-                owner, name, args, ..
             } if owner == "java/lang/String" && name == "valueOf" && args.len() == 1 => {
                 let text = self.expr(&args[0], 15, false);
                 (15, text)
@@ -1936,7 +1989,7 @@ fn first_assigned_value(nodes: &[Node], slot: u16) -> Option<&Expr> {
     None
 }
 
-fn adapt_return_cast(expression: Expr, method_return: &str) -> Expr {
+fn adapt_return_cast(expression: Expr, method_return: &str, returns_type_variable: bool) -> Expr {
     match expression {
         Expr::Cast { expr, ty } if method_return.ends_with("[]") && method_return != "Object[]" => {
             let rendered_erasure = render_signature(&ty, &mut Imports::new(""));
@@ -1955,8 +2008,20 @@ fn adapt_return_cast(expression: Expr, method_return: &str) -> Expr {
             otherwise,
         } => Expr::Ternary {
             condition,
-            then: Box::new(adapt_return_cast(*then, method_return)),
-            otherwise: Box::new(adapt_return_cast(*otherwise, method_return)),
+            then: Box::new(adapt_return_cast(
+                *then,
+                method_return,
+                returns_type_variable,
+            )),
+            otherwise: Box::new(adapt_return_cast(
+                *otherwise,
+                method_return,
+                returns_type_variable,
+            )),
+        },
+        other if returns_type_variable => Expr::Cast {
+            expr: Box::new(other),
+            ty: method_return.to_string(),
         },
         other => other,
     }
@@ -2228,6 +2293,15 @@ fn substitute_locals(expression: &Expr, substitutions: &HashMap<u16, Expr>) -> E
     if let Expr::Local(slot) = expression {
         if let Some(replacement) = substitutions.get(slot) {
             return replacement.clone();
+        }
+    }
+    if let Expr::PostIncrement(slot) = expression {
+        if let Some(replacement) = substitutions.get(slot) {
+            return match replacement {
+                Expr::Raw(name) => Expr::Raw(format!("{name}++")),
+                Expr::Local(slot) => Expr::PostIncrement(*slot),
+                other => other.clone(),
+            };
         }
     }
     let sub = |expr: &Expr| substitute_locals(expr, substitutions);

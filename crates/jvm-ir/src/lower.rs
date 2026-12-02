@@ -120,6 +120,72 @@ fn cast_type(op: u8) -> Option<&'static str> {
     })
 }
 
+/// Fold the integer/null guard shapes that control-flow obfuscators leave
+/// behind. This is deliberately local and type-preserving: it never evaluates
+/// user code, division by zero, or operations involving non-literals.
+fn make_bin(operator: BinOp, left: Expr, right: Expr) -> Expr {
+    if let (Expr::Const(Const::Int(a)), Expr::Const(Const::Int(b))) = (&left, &right) {
+        let value = match operator {
+            BinOp::Add => Some(a.wrapping_add(*b)),
+            BinOp::Sub => Some(a.wrapping_sub(*b)),
+            BinOp::Mul => Some(a.wrapping_mul(*b)),
+            BinOp::Div if *b != 0 => Some(a.wrapping_div(*b)),
+            BinOp::Rem if *b != 0 => Some(a.wrapping_rem(*b)),
+            BinOp::Shl => Some(a.wrapping_shl(*b as u32)),
+            BinOp::Shr => Some(a.wrapping_shr(*b as u32)),
+            BinOp::UShr => Some(((*a as u32).wrapping_shr(*b as u32)) as i32),
+            BinOp::And => Some(a & b),
+            BinOp::Or => Some(a | b),
+            BinOp::Xor => Some(a ^ b),
+            _ => None,
+        };
+        if let Some(value) = value {
+            return Expr::Const(Const::Int(value));
+        }
+    }
+    Expr::Bin(operator, Box::new(left), Box::new(right))
+}
+
+fn make_cmp(operator: CmpOp, left: Expr, right: Expr, reference: bool) -> Expr {
+    let value = match (&left, &right) {
+        (Expr::Const(Const::Int(a)), Expr::Const(Const::Int(b))) if !reference => {
+            Some(match operator {
+                CmpOp::Eq => a == b,
+                CmpOp::Ne => a != b,
+                CmpOp::Lt => a < b,
+                CmpOp::Ge => a >= b,
+                CmpOp::Gt => a > b,
+                CmpOp::Le => a <= b,
+            })
+        }
+        (Expr::Const(Const::Bool(a)), Expr::Const(Const::Bool(b))) if !reference => {
+            let a = *a as i32;
+            let b = *b as i32;
+            Some(match operator {
+                CmpOp::Eq => a == b,
+                CmpOp::Ne => a != b,
+                CmpOp::Lt => a < b,
+                CmpOp::Ge => a >= b,
+                CmpOp::Gt => a > b,
+                CmpOp::Le => a <= b,
+            })
+        }
+        (Expr::Const(Const::Null), Expr::Const(Const::Null)) if reference => {
+            Some(matches!(operator, CmpOp::Eq))
+        }
+        _ => None,
+    };
+    if let Some(value) = value {
+        return Expr::Const(Const::Bool(value));
+    }
+    Expr::Cmp {
+        op: operator,
+        left: Box::new(left),
+        right: Box::new(right),
+        reference,
+    }
+}
+
 fn array_store_descriptor(op: u8) -> &'static str {
     match op {
         79 => "I",
@@ -379,7 +445,7 @@ fn version_key(
     30_000 + category as u16
 }
 
-fn local_versions(method: &MethodInfo, insns: &[Insn]) -> HashMap<(u16, u16), u16> {
+pub fn local_versions(method: &MethodInfo, insns: &[Insn]) -> HashMap<(u16, u16), u16> {
     let parameters = parameter_slots(method);
     let mut keys: HashMap<u16, HashSet<u16>> = HashMap::new();
     for insn in insns {
@@ -577,7 +643,7 @@ fn transfer(
             if let Some(operator) = bin_op(op) {
                 let right = pop(stack);
                 let left = pop(stack);
-                stack.push(Expr::Bin(operator, Box::new(left), Box::new(right)));
+                stack.push(make_bin(operator, left, right));
             } else {
                 let value = pop(stack);
                 stack.push(Expr::BitNot(Box::new(value)));
@@ -599,7 +665,7 @@ fn transfer(
         148..=152 => {
             let right = pop(stack);
             let left = pop(stack);
-            stack.push(Expr::Bin(BinOp::Sub, Box::new(left), Box::new(right)));
+            stack.push(make_bin(BinOp::Sub, left, right));
         }
         153..=158 => {
             let value = pop(stack);
@@ -618,22 +684,12 @@ fn transfer(
             };
             cond = Some(if boolean_value && (op == 153 || op == 154) {
                 if op == 153 {
-                    Expr::Cmp {
-                        op: CmpOp::Eq,
-                        left: Box::new(value),
-                        right: Box::new(Expr::Const(Const::Bool(false))),
-                        reference: false,
-                    }
+                    make_cmp(CmpOp::Eq, value, Expr::Const(Const::Bool(false)), false)
                 } else {
                     value
                 }
             } else {
-                Expr::Cmp {
-                    op: operator,
-                    left: Box::new(value),
-                    right: Box::new(Expr::Const(Const::Int(0))),
-                    reference: false,
-                }
+                make_cmp(operator, value, Expr::Const(Const::Int(0)), false)
             });
         }
         159..=166 => {
@@ -647,12 +703,7 @@ fn transfer(
                 163 => CmpOp::Gt,
                 _ => CmpOp::Le,
             };
-            cond = Some(Expr::Cmp {
-                op: operator,
-                left: Box::new(left),
-                right: Box::new(right),
-                reference: op >= 165,
-            });
+            cond = Some(make_cmp(operator, left, right, op >= 165));
         }
         167 | 200 => {}
         168 | 169 | 201 => {
@@ -833,21 +884,11 @@ fn transfer(
         196 => {}
         198 => {
             let value = pop(stack);
-            cond = Some(Expr::Cmp {
-                op: CmpOp::Eq,
-                left: Box::new(value),
-                right: Box::new(Expr::Const(Const::Null)),
-                reference: true,
-            });
+            cond = Some(make_cmp(CmpOp::Eq, value, Expr::Const(Const::Null), true));
         }
         199 => {
             let value = pop(stack);
-            cond = Some(Expr::Cmp {
-                op: CmpOp::Ne,
-                left: Box::new(value),
-                right: Box::new(Expr::Const(Const::Null)),
-                reference: true,
-            });
+            cond = Some(make_cmp(CmpOp::Ne, value, Expr::Const(Const::Null), true));
         }
         _ => {}
     }
