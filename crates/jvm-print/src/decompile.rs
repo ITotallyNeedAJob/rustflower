@@ -97,6 +97,7 @@ fn print_class_with(
         class_access: access,
         lambda_depth: 0,
         method_return: String::new(),
+        method_return_descriptor: "V".to_string(),
         breakable_depth: 0,
     };
 
@@ -369,6 +370,7 @@ struct Printer<'a> {
     class_access: u16,
     lambda_depth: usize,
     method_return: String,
+    method_return_descriptor: String,
     breakable_depth: usize,
 }
 
@@ -378,8 +380,12 @@ impl Printer<'_> {
 
         if !self.class.is_record() {
             for field in &self.class.fields {
+                // `$SwitchMap$...` is the int[] javac builds for a switch over
+                // an enum; it is synthetic but referenced by the emitted switch,
+                // so dropping it leaves an undefined symbol.
                 if (field.synthetic
                     && !field.name.starts_with("val$")
+                    && !field.name.contains("$SwitchMap")
                     && field.name != "$assertionsDisabled")
                     || field.access & 0x4000 != 0
                 {
@@ -391,6 +397,13 @@ impl Printer<'_> {
 
         let mut first = true;
         for method in &self.class.methods {
+            if is_synthetic_access_constructor(method) {
+                // `Outer$1`-parameterised constructors exist only so the
+                // enclosing class can reach a private constructor; Java source
+                // has no counterpart, and printing them produces a constructor
+                // nobody can call.
+                continue;
+            }
             if (method.synthetic && !method.name.starts_with("access$"))
                 || self.is_default_constructor(method)
                 || (self.class.is_record() && self.is_generated_record_member(method))
@@ -479,7 +492,9 @@ impl Printer<'_> {
             }
             count_initializer_writes(&nodes, &mut write_counts);
         }
-        initializers.retain(|name, _| write_counts.get(name).copied() == Some(1));
+        initializers.retain(|name, initializer| {
+            write_counts.get(name).copied() == Some(1) && !references_local(initializer)
+        });
         self.field_initializers = initializers;
     }
 
@@ -561,6 +576,11 @@ impl Printer<'_> {
     }
 
     fn print_field(&mut self, field: &FieldInfo, indent: usize) -> String {
+        // A field initialiser is copied out of `<clinit>`/`<init>`; on a static
+        // field's declaration line there is no `this` in scope, so slot 0 must
+        // not render as `this`. Instance initialisers are still inside an
+        // implicit constructor and may legitimately refer to `this`.
+        self.instance = field.access & 0x0008 == 0;
         let mut out = String::new();
         out.push_str(&INDENT.repeat(indent));
         out.push_str(&field_modifiers(field.access));
@@ -575,6 +595,12 @@ impl Printer<'_> {
             let value = coerce_for_descriptor(&value, &field.descriptor);
             let value_text = self.expr(&value, 0, diamond);
             out.push_str(&format!(" = {value_text}"));
+        } else if let Some(text) = constant_field_text(&field.descriptor, field.constant_value.as_ref())
+        {
+            // Compile-time constants live in a `ConstantValue` attribute rather
+            // than a `<clinit>` store, so omitting it would leave a
+            // `static final` field both uninitialised and unassignable.
+            out.push_str(&format!(" = {text}"));
         }
         out.push_str(";\n");
         out
@@ -664,6 +690,7 @@ impl Printer<'_> {
                 );
                 fold_array_initializers(&mut nodes);
                 remove_initializer_assignments(&mut nodes, &self.field_initializers);
+                prune_unreachable(&mut nodes);
                 strip_trailing_return(&mut nodes);
                 if nodes.is_empty() || self.class.is_interface() {
                     return String::new();
@@ -704,6 +731,11 @@ impl Printer<'_> {
                 (String::new(), params.join(", "), ret, Vec::new())
             });
         self.method_return = result.clone();
+        self.method_return_descriptor = method
+            .descriptor
+            .rsplit_once(')')
+            .map(|(_, ret)| ret.to_string())
+            .unwrap_or_else(|| "V".to_string());
         if throws.is_empty() {
             throws = method
                 .exceptions
@@ -738,6 +770,9 @@ impl Printer<'_> {
                 if self.class.is_enum() && method.name == "<init>" && method.signature.is_some() {
                     names = names.into_iter().skip(2).collect();
                 }
+                // The synthetic enclosing-instance parameter is absent from the
+                // `Signature` attribute but present in the descriptor; the
+                // parameter list is trimmed once, after this block.
                 let inner_outer = self
                     .class
                     .inner_classes
@@ -751,6 +786,7 @@ impl Printer<'_> {
                 {
                     names = names.into_iter().skip(1).collect();
                 }
+                let types = types;
                 types
                     .iter()
                     .zip(names)
@@ -787,16 +823,30 @@ impl Printer<'_> {
             parameter_parts = parameter_parts.into_iter().skip(2).collect();
         }
 
+        // Whether this class holds an enclosing instance is decided by the
+        // `this$0` field javac always synthesises, not by `InnerClasses`
+        // alone: anonymous and local classes routinely carry no
+        // `outer_class_info_index`.
+        let holds_outer_instance = self.class.fields.iter().any(|field| field.name == "this$0");
         let outer_class = self
             .class
             .inner_classes
             .iter()
             .find(|entry| entry.inner_class == self.class.this_class)
-            .and_then(|entry| entry.outer_class.as_ref());
+            .and_then(|entry| entry.outer_class.as_ref())
+            .map(|outer| outer.to_string())
+            .or_else(|| {
+                self.class
+                    .this_class
+                    .rsplit_once('$')
+                    .map(|(outer, _)| outer.to_string())
+            });
         if method.name == "<init>"
             && self.class_access & 0x0008 == 0
             && method.signature.is_none()
+            && holds_outer_instance
             && outer_class
+                .as_deref()
                 .is_some_and(|outer| method.descriptor.starts_with(&format!("(L{outer};")))
         {
             parameter_parts = parameter_parts.into_iter().skip(1).collect();
@@ -892,6 +942,10 @@ impl Printer<'_> {
         }
         if method.name == "<init>" {
             remove_initializer_assignments(&mut nodes, &self.field_initializers);
+        }
+        prune_unreachable(&mut nodes);
+        if method.name == "<init>" {
+            hoist_constructor_delegation(&mut nodes);
         }
         strip_trailing_return(&mut nodes);
 
@@ -1187,7 +1241,14 @@ impl Printer<'_> {
                     let value = coerce_for_descriptor(value, desc);
                     let value_text = self.expr(&value, 0, false);
                     let prefix = if *is_static {
-                        format!("{}.", self.imports.simple(owner.as_str()))
+                        // A blank `static final` field may only be assigned by
+                        // simple name, so qualifying with the owning class both
+                        // breaks `final` semantics and reads worse.
+                        if owner == &self.class.this_class {
+                            String::new()
+                        } else {
+                            format!("{}.", self.imports.simple(owner.as_str()))
+                        }
                     } else {
                         match receiver.as_deref() {
                             Some(Expr::Local(0)) if self.instance => "this.".to_string(),
@@ -1203,7 +1264,19 @@ impl Printer<'_> {
                     };
                     out.push_str(&format!("{padding}{prefix}{name} = {value_text};\n"));
                 }
-                AssignTarget::Array { array, index, .. } => {
+                AssignTarget::Array { array, index, desc } => {
+                    // `bastore` into a `boolean[]` carries 0/1 in the bytecode;
+                    // Java needs `false`/`true`. The element descriptor is the
+                    // only place that information survives.
+                    let element = match array.as_ref() {
+                        Expr::Local(slot) => self
+                            .locals
+                            .get(slot)
+                            .map(|local| local.descriptor.trim_start_matches('[').to_string())
+                            .unwrap_or_else(|| element_descriptor(desc)),
+                        _ => element_descriptor(desc),
+                    };
+                    let value = &coerce_for_descriptor(value, &element);
                     let mut array_text = self.expr(array, 15, false);
                     if matches!(
                         array.as_ref(),
@@ -1230,7 +1303,11 @@ impl Printer<'_> {
             }
             Stmt::Return(value) => match value {
                 Some(value) => {
-                    let value = coerce_for_descriptor(value, &self.method_return);
+                    // Coerce against the JVM descriptor. `method_return` is the
+                    // *rendered* type, where a type variable named `F` would
+                    // otherwise be mistaken for the `float` descriptor.
+                    let value = coerce_for_descriptor(value, &self.method_return_descriptor);
+                    let value = self.cast_to_generic_return(value);
                     let value = adapt_return_cast(
                         value,
                         &self.method_return,
@@ -1582,7 +1659,13 @@ impl Printer<'_> {
             Expr::Neg(inner) => (13, format!("-{}", self.expr(inner, 13, false))),
             Expr::BitNot(inner) => (13, format!("~{}", self.expr(inner, 13, false))),
             Expr::Cast { expr, ty } => {
-                let rendered = render_signature(ty, &mut self.imports);
+                // A type variable named `F` must not be read as the `float`
+                // descriptor, which is what `render_signature` would do.
+                let rendered = if self.is_type_variable(ty) {
+                    ty.clone()
+                } else {
+                    render_signature(ty, &mut self.imports)
+                };
                 let inner = self.expr(expr, 13, false);
                 (13, format!("({rendered}) {inner}"))
             }
@@ -1594,19 +1677,48 @@ impl Printer<'_> {
             Expr::New { ty, desc, args } => {
                 let rendered = self.imports.simple(ty.as_str());
                 let generic = if diamond { "<>" } else { "" };
-                let parameter_types = method_parameter_descriptors(desc);
-                let coerced: Vec<Expr> = args
+                // A non-static inner class takes its enclosing instance as the
+                // first constructor parameter in bytecode, but Java source
+                // never passes it explicitly (`new Inner(...)` or
+                // `outer.new Inner(...)`).
+                let mut visible = args.as_slice();
+                let mut qualifier = String::new();
+                if let Some(outer) = self.enclosing_instance_type(ty) {
+                    if desc.starts_with(&format!("(L{outer};")) && !args.is_empty() {
+                        match &args[0] {
+                            Expr::Local(0) if self.instance => {}
+                            Expr::Const(IConst::Int(0)) if self.instance => {}
+                            receiver => {
+                                qualifier = format!("{}.", self.expr(receiver, 15, false));
+                            }
+                        }
+                        visible = &args[1..];
+                    }
+                }
+                let mut parameter_types = method_parameter_descriptors(desc);
+                let mut visible = visible;
+                if parameter_types
+                    .last()
+                    .is_some_and(|descriptor| descriptor_is_synthetic_marker(descriptor))
+                    && visible.len() == parameter_types.len()
+                    && !visible.is_empty()
+                {
+                    parameter_types.pop();
+                    visible = &visible[..visible.len() - 1];
+                }
+                let offset = args.len().saturating_sub(visible.len());
+                let coerced: Vec<Expr> = visible
                     .iter()
                     .enumerate()
                     .map(|(index, argument)| {
                         parameter_types
-                            .get(index)
+                            .get(index + offset)
                             .map(|descriptor| coerce_for_descriptor(argument, descriptor))
                             .unwrap_or_else(|| argument.clone())
                     })
                     .collect();
                 let arguments = self.expressions(&coerced);
-                (15, format!("new {rendered}{generic}({arguments})"))
+                (15, format!("{qualifier}new {rendered}{generic}({arguments})"))
             }
             Expr::ArrayInitializer { ty, values } => {
                 let element = if ty.starts_with('[') {
@@ -1679,12 +1791,47 @@ impl Printer<'_> {
                     } else {
                         args
                     };
-                let arguments = self.expressions(visible_args);
+                let mut parameter_types = method_parameter_descriptors(desc);
+                let mut visible_args = visible_args;
+                if parameter_types
+                    .last()
+                    .is_some_and(|descriptor| descriptor_is_synthetic_marker(descriptor))
+                    && visible_args.len() == parameter_types.len()
+                    && !visible_args.is_empty()
+                {
+                    parameter_types.pop();
+                    visible_args = &visible_args[..visible_args.len() - 1];
+                }
+                let offset = args.len().saturating_sub(visible_args.len());
+                let coerced: Vec<Expr> = visible_args
+                    .iter()
+                    .enumerate()
+                    .map(|(index, argument)| {
+                        parameter_types
+                            .get(index + offset)
+                            .map(|descriptor| coerce_for_descriptor(argument, descriptor))
+                            .unwrap_or_else(|| argument.clone())
+                    })
+                    .collect();
+                let arguments = self.expressions(&coerced);
                 (15, format!("{keyword}({arguments})"))
             }
             Expr::Invoke {
-                owner, name, args, ..
-            } if owner == "java/lang/String" && name == "valueOf" && args.len() == 1 => {
+                owner,
+                name,
+                desc,
+                args,
+                ..
+            } if owner == "java/lang/String"
+                && name == "valueOf"
+                && args.len() == 1
+                && method_parameter_descriptors(desc)
+                    .first()
+                    .is_some_and(|parameter| parameter == "Ljava/lang/String;") =>
+            {
+                // Only `valueOf(String)` is the identity. Eliding the other
+                // overloads turns a String into a char/int/array and breaks
+                // both the type and the value.
                 let text = self.expr(&args[0], 15, false);
                 (15, text)
             }
@@ -1753,6 +1900,55 @@ impl Printer<'_> {
         }
     }
 
+    /// The enclosing class of `ty` when it is a *non-static* nested class we
+    /// are in the middle of printing, i.e. when its constructor takes a hidden
+    /// enclosing-instance argument.
+    fn enclosing_instance_type(&self, ty: &str) -> Option<String> {
+        let entry = self
+            .class
+            .inner_classes
+            .iter()
+            .find(|entry| entry.inner_class == ty)?;
+        if entry.access & 0x0008 != 0 {
+            return None;
+        }
+        if let Some(outer) = &entry.outer_class {
+            return Some(outer.clone());
+        }
+        let (outer, _) = ty.rsplit_once('$')?;
+        Some(outer.to_string())
+    }
+
+    /// javac infers the type arguments of a call from the assignment context,
+    /// and that context is gone once the value is rebuilt. When the declared
+    /// return type is generic and the expression's own erasure is narrower,
+    /// put the cast back so the call still type-checks.
+    fn cast_to_generic_return(&mut self, value: Expr) -> Expr {
+        let target = self.method_return.clone();
+        let target_raw = raw_type(&target);
+        if !target.contains('<') && !self.is_type_variable(&target_raw) {
+            return value;
+        }
+        if matches!(value, Expr::Cast { .. } | Expr::Const(_)) {
+            return value;
+        }
+        let Some(descriptor) = descriptor_of(&value, &self.locals) else {
+            return value;
+        };
+        let expression_raw = raw_type(&render_signature(&descriptor, &mut Imports::new("")));
+        if expression_raw.is_empty()
+            || expression_raw == target_raw
+            || expression_raw == "Object"
+            || target_raw == "Object"
+        {
+            return value;
+        }
+        Expr::Cast {
+            expr: Box::new(value),
+            ty: target,
+        }
+    }
+
     fn expressions(&mut self, expressions: &[Expr]) -> String {
         expressions
             .iter()
@@ -1805,12 +2001,13 @@ fn anonymous_enum_constant_body(class: &ClassFile, imports: &mut Imports) -> Str
         declared: HashSet::new(),
         ever_declared: HashSet::new(),
         instance: true,
+        method_return: String::new(),
+        method_return_descriptor: "V".to_string(),
         field_initializers: HashMap::new(),
         type_variables: class_type_variables(class),
         method_type_variables: HashSet::new(),
         class_access: class.access,
         lambda_depth: 0,
-        method_return: String::new(),
         breakable_depth: 0,
     };
     let mut out = String::new();
@@ -2494,6 +2691,80 @@ fn escape(value: &str) -> String {
     out
 }
 
+/// True when the expression mentions a local variable. Such an initialiser
+/// belongs to a block (`static { ... }` or constructor body) and cannot be
+/// moved onto the field declaration.
+fn references_local(expression: &Expr) -> bool {
+    let mut found = false;
+    visit_expr(expression, &mut |candidate| {
+        if matches!(candidate, Expr::Local(_)) {
+            found = true;
+        }
+    });
+    found
+}
+
+/// Depth-first visit of every sub-expression.
+fn visit_expr(expression: &Expr, visit: &mut impl FnMut(&Expr)) {
+    visit(expression);
+    match expression {
+        Expr::Const(_) | Expr::Local(_) | Expr::Raw(_) | Expr::PostIncrement(_) => {}
+        Expr::Field { receiver, .. } => {
+            if let Some(receiver) = receiver {
+                visit_expr(receiver, visit);
+            }
+        }
+        Expr::ArrayLoad { array, index, .. } => {
+            visit_expr(array, visit);
+            visit_expr(index, visit);
+        }
+        Expr::ArrayLength(array) => visit_expr(array, visit),
+        Expr::Bin(_, left, right) | Expr::Cmp { left, right, .. } => {
+            visit_expr(left, visit);
+            visit_expr(right, visit);
+        }
+        Expr::Truthy(inner) | Expr::Neg(inner) | Expr::BitNot(inner) => visit_expr(inner, visit),
+        Expr::Cast { expr, .. } | Expr::InstanceOf { expr, .. } => visit_expr(expr, visit),
+        Expr::New { args, .. } => {
+            for arg in args {
+                visit_expr(arg, visit);
+            }
+        }
+        Expr::NewArray { dimensions, .. } => {
+            for dimension in dimensions {
+                visit_expr(dimension, visit);
+            }
+        }
+        Expr::ArrayInitializer { values, .. } => {
+            for value in values {
+                visit_expr(value, visit);
+            }
+        }
+        Expr::Invoke { receiver, args, .. } => {
+            if let Some(receiver) = receiver {
+                visit_expr(receiver, visit);
+            }
+            for arg in args {
+                visit_expr(arg, visit);
+            }
+        }
+        Expr::Lambda { captures, .. } => {
+            for capture in captures {
+                visit_expr(capture, visit);
+            }
+        }
+        Expr::Ternary {
+            condition,
+            then,
+            otherwise,
+        } => {
+            visit_expr(condition, visit);
+            visit_expr(then, visit);
+            visit_expr(otherwise, visit);
+        }
+    }
+}
+
 fn collect_initializers(nodes: &[Node], out: &mut HashMap<String, Expr>) {
     for node in nodes {
         match node {
@@ -2608,6 +2879,95 @@ fn remove_initializer_assignments(nodes: &mut Vec<Node>, initializers: &HashMap<
         }
     }
     nodes.retain(|node| !matches!(node, Node::Simple(statements) if statements.is_empty()));
+}
+
+/// `this(...)`/`super(...)` must be the first statement of a constructor.
+/// Field initialisation or argument shuffling can end up in front of it after
+/// structuring, and javac rejects that outright.
+fn hoist_constructor_delegation(nodes: &mut Vec<Node>) {
+    let is_delegation = |statement: &Stmt| {
+        matches!(
+            statement,
+            Stmt::Expression(Expr::Invoke {
+                name,
+                receiver: Some(receiver),
+                ..
+            }) if name == "<init>"
+                && matches!(**receiver, Expr::Local(0) | Expr::Const(IConst::Int(0)))
+        )
+    };
+    let mut found: Option<(usize, usize)> = None;
+    for (node_index, node) in nodes.iter().enumerate() {
+        if let Node::Simple(statements) = node {
+            if let Some(statement_index) = statements.iter().position(is_delegation) {
+                found = Some((node_index, statement_index));
+                break;
+            }
+        }
+    }
+    let Some((node_index, statement_index)) = found else {
+        return;
+    };
+    if node_index == 0 && statement_index == 0 {
+        return;
+    }
+    let statement = match &mut nodes[node_index] {
+        Node::Simple(statements) => statements.remove(statement_index),
+        _ => return,
+    };
+    match &mut nodes[0] {
+        Node::Simple(statements) => statements.insert(0, statement),
+        _ => nodes.insert(0, Node::Simple(vec![statement])),
+    }
+}
+
+/// Drop code that javac can never reach, because a preceding statement in the
+/// same block always transfers control (`return`, `throw`, `break`,
+/// `continue`, or an `if`/`switch` whose every arm does). The bytecode often
+/// keeps such remainders, and javac rejects them as "unreachable statement".
+fn prune_unreachable(nodes: &mut Vec<Node>) {
+    for node in nodes.iter_mut() {
+        match node {
+            Node::Simple(statements) => {
+                if let Some(index) = statements
+                    .iter()
+                    .position(|statement| matches!(statement, Stmt::Return(_) | Stmt::Throw(_)))
+                {
+                    statements.truncate(index + 1);
+                }
+            }
+            Node::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                prune_unreachable(then_body);
+                prune_unreachable(else_body);
+            }
+            Node::While { body, .. } | Node::ForEach { body, .. } => prune_unreachable(body),
+            Node::TryCatch {
+                body,
+                catches,
+                finally_body,
+            } => {
+                prune_unreachable(body);
+                for catch in catches.iter_mut() {
+                    prune_unreachable(&mut catch.body);
+                }
+                prune_unreachable(finally_body);
+            }
+            Node::Switch { cases, default, .. } => {
+                for (_, body) in cases.iter_mut() {
+                    prune_unreachable(body);
+                }
+                prune_unreachable(default);
+            }
+            Node::Break | Node::Continue => {}
+        }
+    }
+    if let Some(index) = nodes.iter().position(node_always_exit) {
+        nodes.truncate(index + 1);
+    }
 }
 
 fn nodes_always_exit(nodes: &[Node]) -> bool {
@@ -2979,6 +3339,88 @@ fn descriptor_parts(descriptor: &str, imports: &mut Imports) -> (Vec<String>, St
         },
     };
     (parameters, result)
+}
+
+/// Source text for a `ConstantValue` attribute, honouring the field's
+/// descriptor so a `char` constant prints as a character literal.
+/// True when a descriptor names a compiler-generated marker class such as
+/// `.../ThreadUtils$1` — the dummy parameter javac used for synthetic access
+/// constructors before nestmates existed.
+/// Element descriptor for an array store: `bastore` encodes `boolean[]` and
+/// `byte[]` identically, so fall back to the array's own descriptor.
+fn element_descriptor(store_descriptor: &str) -> String {
+    match store_descriptor {
+        "[Z" | "Z" => "Z".to_string(),
+        other => other.trim_start_matches('[').to_string(),
+    }
+}
+
+fn descriptor_is_synthetic_marker(descriptor: &str) -> bool {
+    let Some(object) = descriptor
+        .strip_prefix('L')
+        .and_then(|value| value.strip_suffix(';'))
+    else {
+        return false;
+    };
+    let tail = object.rsplit('$').next().unwrap_or(object);
+    !tail.is_empty() && tail.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+/// A constructor whose last parameter is a synthetic marker class.
+fn is_synthetic_access_constructor(method: &MethodInfo) -> bool {
+    method.name == "<init>"
+        && method_parameter_descriptors(&method.descriptor)
+            .last()
+            .is_some_and(|descriptor| descriptor_is_synthetic_marker(descriptor))
+}
+
+fn constant_field_text(
+    descriptor: &str,
+    constant: Option<&jvm_codec::constant_pool::Constant>,
+) -> Option<String> {
+    use jvm_codec::constant_pool::Constant;
+    let constant = constant?;
+    Some(match (descriptor, constant) {
+        ("C", Constant::Int(value)) => format!("'{}'", escape_char(*value as u32)),
+        ("Z", Constant::Int(value)) => (*value != 0).to_string(),
+        ("J", Constant::Long(value)) => format!("{value}L"),
+        ("F", Constant::Float(value)) => format_float(*value as f64, true),
+        ("D", Constant::Double(value)) => format_float(*value, false),
+        (_, Constant::String(value)) => format!("\"{}\"", escape(value)),
+        (_, Constant::Int(value)) => value.to_string(),
+        (_, Constant::Long(value)) => format!("{value}L"),
+        (_, Constant::Float(value)) => format_float(*value as f64, true),
+        (_, Constant::Double(value)) => format_float(*value, false),
+    })
+}
+
+fn escape_char(value: u32) -> String {
+    match value {
+        0x0a => "\\n".to_string(),
+        0x0d => "\\r".to_string(),
+        0x09 => "\\t".to_string(),
+        0x0c => "\\f".to_string(),
+        0x08 => "\\b".to_string(),
+        0x27 => "\\'".to_string(),
+        0x5c => "\\\\".to_string(),
+        value if (0x20..0x7f).contains(&value) => char::from_u32(value).unwrap().to_string(),
+        value => format!("\\u{:04x}", value & 0xffff),
+    }
+}
+
+fn format_float(value: f64, single: bool) -> String {
+    let suffix = if single { "f" } else { "" };
+    if value.is_nan() {
+        format!("0.0{suffix} /* NaN */")
+    } else if value.is_infinite() {
+        if value.is_sign_negative() {
+            format!("-1.0{suffix} / 0.0{suffix} /* -Infinity */")
+        } else {
+            format!("1.0{suffix} / 0.0{suffix} /* Infinity */")
+        }
+    } else {
+        format!("{value:E}")
+    }
 }
 
 fn method_modifiers(access: u16) -> String {
