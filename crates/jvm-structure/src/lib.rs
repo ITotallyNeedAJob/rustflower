@@ -223,14 +223,15 @@ impl<'a> Context<'a> {
                             pc = target;
                             continue;
                         }
-                        if goto_target > target && goto_target >= end {
+                        if goto_target > target && goto_target > end {
                             // The fall-through arm escapes the region being built
                             // (commonly a loop exit in short-circuit logic). Its
                             // counterpart is the continuation, not an else branch:
                             // structuring it as an if/else re-reads the continuation
                             // and can duplicate a loop body exponentially.
-                            let then_body = self.build(next_pc, goto.insn.offset, depth + 1);
-                            nodes.push(make_if(negate(condition), then_body, Vec::new()));
+                            let mut then_body = self.build(next_pc, goto.insn.offset, depth + 1);
+                            then_body.push(Node::Break);
+                            nodes.push(make_if(condition.clone(), then_body, Vec::new()));
                             pc = target;
                             continue;
                         }
@@ -277,6 +278,22 @@ impl<'a> Context<'a> {
                                     })
                                 }) {
                                     self.patches.insert(assign_pc, (final_slot, value));
+                                    pc = assign_pc;
+                                    continue;
+                                }
+                                let returns_folded_value =
+                                    self.step(assign_pc).is_some_and(|join| {
+                                        join.emitted.iter().any(|statement| {
+                                            matches!(
+                                                statement,
+                                                Stmt::Return(Some(Expr::Ternary { .. }))
+                                            )
+                                        })
+                                    });
+                                if returns_folded_value {
+                                    // The return at the join already contains this diamond's
+                                    // condition. Emitting the now-empty branch as well would
+                                    // evaluate a side-effecting condition twice.
                                     pc = assign_pc;
                                     continue;
                                 }

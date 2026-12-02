@@ -747,7 +747,7 @@ fn successors(insns: &[Insn], index: usize, method: &MethodInfo) -> Vec<usize> {
             push_target(insns, &mut result, Some(*target));
         }
         push_target(insns, &mut result, insn.switch_default);
-    } else if (153..=168).contains(&op) || matches!(op, 198 | 199) {
+    } else if (153..=166).contains(&op) || matches!(op, 198 | 199) {
         push_target(insns, &mut result, insn.target);
         if index + 1 < insns.len() {
             result.push(index + 1);
@@ -766,6 +766,113 @@ fn successors(insns: &[Insn], index: usize, method: &MethodInfo) -> Vec<usize> {
     result
 }
 
+fn conditional_op(op: u8) -> bool {
+    (153..=166).contains(&op) || matches!(op, 198 | 199)
+}
+
+fn goto_op(op: u8) -> bool {
+    op == 167 || op == 200
+}
+
+fn leaf_value(insns: &[Insn], steps: &[Option<Step>], start: usize, end: usize) -> Option<Expr> {
+    let mut value = None;
+    for index in start..end {
+        if goto_op(effective_op(&insns[index])) {
+            continue;
+        }
+        if conditional_op(effective_op(&insns[index])) {
+            return None;
+        }
+        let step = steps.get(index)?.as_ref()?;
+        if !step.emitted.is_empty() {
+            return None;
+        }
+        value = step.stack_after.last().cloned().or(value);
+    }
+    value
+}
+
+/// Fold the ordered conditional regions that javac emits for a value diamond.
+///
+/// Bytecode lays nested ternaries out as nested forward intervals: the branch
+/// target is the bytecode-true arm and the fall-through interval before it is
+/// the bytecode-false arm. Rebuilding the whole tree at once avoids treating
+/// an inner condition as the condition for an outer arm.
+fn fold_value_region(
+    insns: &[Insn],
+    steps: &[Option<Step>],
+    start: usize,
+    end: usize,
+) -> Option<Expr> {
+    if start >= end {
+        return None;
+    }
+    let mut branch = None;
+    for index in start..end {
+        let op = effective_op(&insns[index]);
+        if conditional_op(op) {
+            branch = Some(index);
+            break;
+        }
+    }
+    let Some(branch_index) = branch else {
+        return leaf_value(insns, steps, start, end);
+    };
+    let target = insns[branch_index].target?;
+    let true_index = insns.iter().position(|insn| insn.offset == target)?;
+    if true_index <= branch_index + 1 || true_index >= end {
+        return None;
+    }
+    let condition = steps.get(branch_index)?.as_ref()?.cond.clone()?;
+    let when_true = fold_value_region(insns, steps, true_index, end)?;
+    let when_false = fold_value_region(insns, steps, branch_index + 1, true_index)?;
+    Some(Expr::Ternary {
+        condition: Box::new(condition),
+        then: Box::new(when_true),
+        otherwise: Box::new(when_false),
+    })
+}
+
+/// Replace the heuristic pair-wise merge at a return with the complete ordered
+/// conditional tree when the method region is a pure expression diamond. This
+/// both preserves nested outer conditions and keeps each condition in exactly
+/// one evaluation context.
+fn rewrite_return_diamonds(insns: &[Insn], steps: &mut [Option<Step>]) {
+    for index in 0..insns.len() {
+        let op = effective_op(&insns[index]);
+        if !(172..=176).contains(&op) {
+            continue;
+        }
+        let mut replacement = None;
+        for branch_index in 0..index {
+            let branch_op = effective_op(&insns[branch_index]);
+            if !conditional_op(branch_op) {
+                continue;
+            }
+            let Some(target) = insns[branch_index].target else {
+                continue;
+            };
+            if target <= insns[branch_index].offset || target >= insns[index].offset {
+                continue;
+            }
+            if let Some(value) = fold_value_region(insns, steps, branch_index, index) {
+                replacement = Some(value);
+                break;
+            }
+        }
+        if let Some(value) = replacement {
+            if let Some(step) = steps[index].as_mut() {
+                for statement in &mut step.emitted {
+                    if let Stmt::Return(Some(current)) = statement {
+                        *current = value;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn simple_diamond(
     insns: &[Insn],
     steps: &[Option<Step>],
@@ -775,7 +882,7 @@ fn simple_diamond(
     for branch_index in (0..join_index).rev() {
         let branch = &insns[branch_index];
         let op = effective_op(branch);
-        if !((153..=168).contains(&op) || matches!(op, 198 | 199)) {
+        if !((153..=166).contains(&op) || matches!(op, 198 | 199)) {
             continue;
         }
         let true_start = branch.target?;
@@ -898,14 +1005,18 @@ pub fn lower(class: &ClassFile, method: &MethodInfo, insns: &[Insn]) -> Vec<Step
 
         for successor in &edges[index] {
             let successor = *successor;
-            let joined = join_state(
-                states[successor].as_ref(),
-                &stack,
-                index,
-                insns,
-                &steps,
-                successor,
-            );
+            let joined = if predecessors[successor].len() <= 1 {
+                stack.clone()
+            } else {
+                join_state(
+                    states[successor].as_ref(),
+                    &stack,
+                    index,
+                    insns,
+                    &steps,
+                    successor,
+                )
+            };
             if states[successor].as_ref() != Some(&joined) {
                 states[successor] = Some(joined);
                 if !queued[successor] {
@@ -917,5 +1028,6 @@ pub fn lower(class: &ClassFile, method: &MethodInfo, insns: &[Insn]) -> Vec<Step
         let _ = &predecessors;
     }
 
+    rewrite_return_diamonds(insns, &mut steps);
     steps.into_iter().flatten().collect()
 }

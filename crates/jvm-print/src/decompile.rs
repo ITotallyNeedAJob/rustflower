@@ -315,8 +315,15 @@ fn print_class_with(
             } else {
                 format!("{}({arguments})", field.name)
             };
-            let constant_body = enum_constant_children
-                .get(constants.len())
+            let constant_body = printer
+                .field_initializers
+                .get(&field.name)
+                .and_then(|initializer| match initializer {
+                    Expr::New { ty, .. } => enum_constant_children
+                        .iter()
+                        .find(|child| child.this_class == *ty),
+                    _ => None,
+                })
                 .map(|child| anonymous_enum_constant_body(child, &mut printer.imports))
                 .unwrap_or_default();
             if constant_body.trim().is_empty() {
@@ -517,6 +524,7 @@ impl Printer<'_> {
         types: &[String],
     ) -> Vec<String> {
         let widths = descriptor_widths(descriptor);
+        let parameter_descriptors = method_parameter_descriptors(descriptor);
         let mut slot = if self.instance { 1u16 } else { 0u16 };
         let mut names = Vec::with_capacity(types.len());
         for (index, width) in widths.iter().enumerate() {
@@ -528,6 +536,17 @@ impl Printer<'_> {
                 })
                 .map(|variable| variable.name.clone())
                 .unwrap_or_else(|| format!("arg{index}"));
+            self.locals.entry(slot).or_insert_with(|| LocalInfo {
+                index: slot,
+                name: name.clone(),
+                descriptor: parameter_descriptors
+                    .get(index)
+                    .cloned()
+                    .unwrap_or_else(|| "Ljava/lang/Object;".to_string()),
+                signature: None,
+                start_pc: 0,
+                length: 0,
+            });
             self.declared.insert(slot);
             self.ever_declared.insert(slot);
             names.push(name);
@@ -821,7 +840,7 @@ impl Printer<'_> {
         );
         fold_array_initializers(&mut nodes);
         if self.class.is_enum() && method.name == "<init>" {
-            strip_enum_super_call(&mut nodes);
+            strip_enum_super_call(&mut nodes, &self.class.this_class);
         }
         if method.name == "<init>" {
             strip_outer_this_assignments(&mut nodes);
@@ -832,6 +851,25 @@ impl Printer<'_> {
         strip_trailing_return(&mut nodes);
 
         out.push_str(" {\n");
+        let hoisted = joined_assignment_slots(&nodes);
+        for slot in hoisted {
+            if self.declared.contains(&slot) {
+                continue;
+            }
+            if !self.locals.contains_key(&slot) {
+                if let Some(value) = first_assigned_value(&nodes, slot) {
+                    self.infer_local(slot, value);
+                }
+            }
+            let ty = self.local_type(slot);
+            out.push_str(&format!(
+                "{}{} {};\n",
+                INDENT.repeat(indent + 1),
+                ty,
+                self.local_name(slot)
+            ));
+            self.declared.insert(slot);
+        }
         self.print_nodes(&nodes, &mut out, indent + 1);
         out.push_str(&INDENT.repeat(indent));
         out.push_str("}\n");
@@ -1121,11 +1159,8 @@ impl Printer<'_> {
             }
             Stmt::Return(value) => match value {
                 Some(value) => {
-                    let value = if self.method_return == "boolean" {
-                        coerce_boolean_constants(value)
-                    } else {
-                        value.clone()
-                    };
+                    let value = coerce_for_descriptor(value, &self.method_return);
+                    let value = adapt_return_cast(value, &self.method_return);
                     let text = self.expr(&value, 0, false);
                     out.push_str(&format!("{padding}return {text};\n"));
                 }
@@ -1539,11 +1574,14 @@ impl Printer<'_> {
                     .and_then(|entry| entry.outer_class.as_ref());
                 let hides_outer_argument = owner == &self.class.this_class
                     && outer_class.is_some_and(|outer| desc.starts_with(&format!("(L{outer};")));
-                let visible_args = if hides_outer_argument && !args.is_empty() {
-                    &args[1..]
-                } else {
-                    args
-                };
+                let visible_args =
+                    if owner == &self.class.this_class && self.class.is_enum() && args.len() >= 2 {
+                        &args[2..]
+                    } else if hides_outer_argument && !args.is_empty() {
+                        &args[1..]
+                    } else {
+                        args
+                    };
                 let arguments = self.expressions(visible_args);
                 (15, format!("{keyword}({arguments})"))
             }
@@ -1718,8 +1756,191 @@ fn anonymous_enum_constant_body(class: &ClassFile, imports: &mut Imports) -> Str
     out
 }
 
-fn coerce_boolean_constants(expression: &Expr) -> Expr {
-    coerce_for_descriptor(expression, "Z")
+fn assigned_slots(nodes: &[Node], out: &mut HashSet<u16>) {
+    for node in nodes {
+        match node {
+            Node::Simple(statements) => {
+                for statement in statements {
+                    if let Stmt::Assign {
+                        target: AssignTarget::Local(slot),
+                        ..
+                    } = statement
+                    {
+                        out.insert(*slot);
+                    }
+                }
+            }
+            Node::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                assigned_slots(then_body, out);
+                assigned_slots(else_body, out);
+            }
+            Node::While { body, .. } | Node::ForEach { body, .. } => assigned_slots(body, out),
+            Node::TryCatch {
+                body,
+                catches,
+                finally_body,
+            } => {
+                assigned_slots(body, out);
+                for catch in catches {
+                    assigned_slots(&catch.body, out);
+                }
+                assigned_slots(finally_body, out);
+            }
+            Node::Switch { cases, default, .. } => {
+                for (_, body) in cases {
+                    assigned_slots(body, out);
+                }
+                assigned_slots(default, out);
+            }
+            Node::Break | Node::Continue => {}
+        }
+    }
+}
+
+fn joined_assignment_slots(nodes: &[Node]) -> Vec<u16> {
+    let mut result = HashSet::new();
+    collect_joined_assignment_slots(nodes, &mut result);
+    let mut result = result.into_iter().collect::<Vec<_>>();
+    result.sort_unstable();
+    result
+}
+
+fn collect_joined_assignment_slots(nodes: &[Node], result: &mut HashSet<u16>) {
+    for node in nodes {
+        match node {
+            Node::If {
+                then_body,
+                else_body,
+                ..
+            } if !else_body.is_empty() => {
+                let mut then_slots = HashSet::new();
+                let mut else_slots = HashSet::new();
+                assigned_slots(then_body, &mut then_slots);
+                assigned_slots(else_body, &mut else_slots);
+                result.extend(then_slots.intersection(&else_slots).copied());
+                collect_joined_assignment_slots(then_body, result);
+                collect_joined_assignment_slots(else_body, result);
+            }
+            Node::If { then_body, .. } => collect_joined_assignment_slots(then_body, result),
+            Node::While { body, .. } | Node::ForEach { body, .. } => {
+                collect_joined_assignment_slots(body, result)
+            }
+            Node::TryCatch {
+                body,
+                catches,
+                finally_body,
+            } => {
+                collect_joined_assignment_slots(body, result);
+                for catch in catches {
+                    collect_joined_assignment_slots(&catch.body, result);
+                }
+                collect_joined_assignment_slots(finally_body, result);
+            }
+            Node::Switch { cases, default, .. } => {
+                for (_, body) in cases {
+                    collect_joined_assignment_slots(body, result);
+                }
+                collect_joined_assignment_slots(default, result);
+            }
+            Node::Simple(_) | Node::Break | Node::Continue => {}
+        }
+    }
+}
+
+fn first_assigned_value(nodes: &[Node], slot: u16) -> Option<&Expr> {
+    for node in nodes {
+        match node {
+            Node::Simple(statements) => {
+                for statement in statements {
+                    if let Stmt::Assign {
+                        target: AssignTarget::Local(index),
+                        value,
+                    } = statement
+                    {
+                        if *index == slot {
+                            return Some(value);
+                        }
+                    }
+                }
+            }
+            Node::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                if let Some(value) = first_assigned_value(then_body, slot) {
+                    return Some(value);
+                }
+                if let Some(value) = first_assigned_value(else_body, slot) {
+                    return Some(value);
+                }
+            }
+            Node::While { body, .. } | Node::ForEach { body, .. } => {
+                if let Some(value) = first_assigned_value(body, slot) {
+                    return Some(value);
+                }
+            }
+            Node::TryCatch {
+                body,
+                catches,
+                finally_body,
+            } => {
+                if let Some(value) = first_assigned_value(body, slot) {
+                    return Some(value);
+                }
+                for catch in catches {
+                    if let Some(value) = first_assigned_value(&catch.body, slot) {
+                        return Some(value);
+                    }
+                }
+                if let Some(value) = first_assigned_value(finally_body, slot) {
+                    return Some(value);
+                }
+            }
+            Node::Switch { cases, default, .. } => {
+                for (_, body) in cases {
+                    if let Some(value) = first_assigned_value(body, slot) {
+                        return Some(value);
+                    }
+                }
+                if let Some(value) = first_assigned_value(default, slot) {
+                    return Some(value);
+                }
+            }
+            Node::Break | Node::Continue => {}
+        }
+    }
+    None
+}
+
+fn adapt_return_cast(expression: Expr, method_return: &str) -> Expr {
+    match expression {
+        Expr::Cast { expr, ty } if method_return.ends_with("[]") && method_return != "Object[]" => {
+            let rendered_erasure = render_signature(&ty, &mut Imports::new(""));
+            if raw_type(&rendered_erasure) == "Object[]" || rendered_erasure == "Object[]" {
+                Expr::Cast {
+                    expr,
+                    ty: method_return.to_string(),
+                }
+            } else {
+                Expr::Cast { expr, ty }
+            }
+        }
+        Expr::Ternary {
+            condition,
+            then,
+            otherwise,
+        } => Expr::Ternary {
+            condition,
+            then: Box::new(adapt_return_cast(*then, method_return)),
+            otherwise: Box::new(adapt_return_cast(*otherwise, method_return)),
+        },
+        other => other,
+    }
 }
 
 fn coerce_for_descriptor(expression: &Expr, descriptor: &str) -> Expr {
@@ -1794,12 +2015,13 @@ fn method_parameter_descriptors(descriptor: &str) -> Vec<String> {
     result
 }
 
-fn strip_enum_super_call(nodes: &mut [Node]) {
+fn strip_enum_super_call(nodes: &mut [Node], this_class: &str) {
     for node in nodes {
         if let Node::Simple(statements) = node {
             if matches!(
                 statements.first(),
-                Some(Stmt::Expression(Expr::Invoke { name, .. })) if name == "<init>"
+                Some(Stmt::Expression(Expr::Invoke { name, owner, .. }))
+                    if name == "<init>" && owner != this_class
             ) {
                 statements.remove(0);
             }
