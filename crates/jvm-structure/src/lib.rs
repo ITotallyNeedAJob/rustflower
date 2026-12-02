@@ -133,6 +133,7 @@ struct Context<'a> {
     by_offset: HashMap<u16, usize>,
     /// Join points whose emitted assignment should become a ternary expression.
     patches: HashMap<u16, (u16, Expr)>,
+    loop_headers: Vec<u16>,
 }
 
 impl<'a> Context<'a> {
@@ -212,11 +213,24 @@ impl<'a> Context<'a> {
                         if goto_target <= pc {
                             // javac `while (cond) { ... }`: condition at the top,
                             // unconditional branch back at the bottom.
+                            self.loop_headers.push(goto_target);
                             let body = self.build(next_pc, goto.insn.offset, depth + 1);
+                            self.loop_headers.pop();
                             nodes.push(Node::While {
                                 condition: negate(condition),
                                 body,
                             });
+                            pc = target;
+                            continue;
+                        }
+                        if goto_target > target && goto_target >= end {
+                            // The fall-through arm escapes the region being built
+                            // (commonly a loop exit in short-circuit logic). Its
+                            // counterpart is the continuation, not an else branch:
+                            // structuring it as an if/else re-reads the continuation
+                            // and can duplicate a loop body exponentially.
+                            let then_body = self.build(next_pc, goto.insn.offset, depth + 1);
+                            nodes.push(make_if(negate(condition), then_body, Vec::new()));
                             pc = target;
                             continue;
                         }
@@ -284,7 +298,9 @@ impl<'a> Context<'a> {
 
                 // Backward conditional branch: do/while, or a break-like exit.
                 if target == start {
+                    self.loop_headers.push(target);
                     let body = self.build(next_pc, pc, depth + 1);
+                    self.loop_headers.pop();
                     nodes.push(Node::While {
                         condition: condition.clone(),
                         body,
@@ -303,7 +319,13 @@ impl<'a> Context<'a> {
                 if target > pc {
                     break;
                 }
+                if self.loop_headers.last().copied() == Some(target) {
+                    nodes.push(Node::Continue);
+                    break;
+                }
+                self.loop_headers.push(target);
                 let body = self.build(target, pc, depth + 1);
+                self.loop_headers.pop();
                 nodes.push(Node::While {
                     condition: Expr::Const(Const::Bool(true)),
                     body,
@@ -425,6 +447,7 @@ pub fn structure(steps: &[Step], locals: &[LocalInfo], code_length: u16) -> Vec<
         steps,
         by_offset,
         patches: HashMap::new(),
+        loop_headers: Vec::new(),
     };
     let mut nodes = context.build(0, code_length, 0);
     recognize_for_each(&mut nodes, locals);
@@ -521,6 +544,7 @@ fn simple_try_catch(
         steps,
         by_offset,
         patches: HashMap::new(),
+        loop_headers: Vec::new(),
     };
     let body = context.build(range.start_pc, try_end, 0);
     let handler_start = handler.insn.offset.saturating_add(handler.insn.size as u16);
@@ -637,6 +661,7 @@ fn simple_try_finally(
         steps,
         by_offset,
         patches: HashMap::new(),
+        loop_headers: Vec::new(),
     };
     let mut body = context.build(range.start_pc, range.end_pc, 0);
     let finally_body = context.build(range.end_pc, normal_finally_end, 0);

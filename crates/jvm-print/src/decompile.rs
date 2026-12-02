@@ -13,7 +13,11 @@ use crate::types::{
 
 const INDENT: &str = "   ";
 
-pub fn print_class(class: &ClassFile, children: &[&ClassFile], nested: bool) -> String {
+pub fn print_class(
+    class: &ClassFile,
+    children: &HashMap<String, Vec<&ClassFile>>,
+    nested: bool,
+) -> String {
     let package = package_of(class);
     if class.this_class.rsplit('/').next() == Some("package-info") {
         return if package.is_empty() {
@@ -51,7 +55,7 @@ fn class_type_variables(class: &ClassFile) -> HashSet<String> {
 
 fn print_class_with(
     class: &ClassFile,
-    children: &[&ClassFile],
+    children: &HashMap<String, Vec<&ClassFile>>,
     nested: bool,
     imports: &mut Imports,
 ) -> String {
@@ -73,7 +77,9 @@ fn print_class_with(
         simple_name: {
             let tail = class.this_class.rsplit('/').next().unwrap_or("Class");
             match tail.rsplit_once('$') {
-                Some((outer, inner)) if !inner.is_empty() && inner.bytes().all(|byte| byte.is_ascii_digit()) => {
+                Some((outer, inner))
+                    if !inner.is_empty() && inner.bytes().all(|byte| byte.is_ascii_digit()) =>
+                {
                     format!("{}Anonymous{}", outer.replace('$', ""), inner)
                 }
                 _ => tail.rsplit('$').next().unwrap_or(tail).to_string(),
@@ -90,14 +96,38 @@ fn print_class_with(
         method_type_variables: HashSet::new(),
         class_access: access,
         lambda_depth: 0,
+        method_return: String::new(),
+        breakable_depth: 0,
     };
 
     let mut body = String::new();
     printer.print_members(&mut body, 1);
-    for child in children {
+    let direct_children = children.get(&class.this_class).cloned().unwrap_or_default();
+    let enum_constant_children: Vec<&ClassFile> = if class.is_enum() {
+        direct_children
+            .iter()
+            .copied()
+            .filter(|child| {
+                child.super_class.as_deref() == Some(class.this_class.as_str())
+                    && child.this_class.rsplit_once('$').is_some_and(|(_, inner)| {
+                        !inner.is_empty() && inner.bytes().all(|byte| byte.is_ascii_digit())
+                    })
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let enum_constant_names: HashSet<&str> = enum_constant_children
+        .iter()
+        .map(|child| child.this_class.as_str())
+        .collect();
+    for child in &direct_children {
+        if enum_constant_names.contains(child.this_class.as_str()) {
+            continue;
+        }
         body.push('\n');
         // Nested classes share the enclosing file's import table.
-        let nested_source = print_class_with(child, &[], true, &mut *printer.imports);
+        let nested_source = print_class_with(child, children, true, &mut *printer.imports);
         for line in nested_source.lines() {
             body.push_str(INDENT);
             body.push_str(line);
@@ -108,7 +138,11 @@ fn print_class_with(
     let kind = if class.is_record() {
         "record"
     } else if class.is_interface() {
-        if class.access & 0x2000 != 0 { "@interface" } else { "interface" }
+        if class.access & 0x2000 != 0 {
+            "@interface"
+        } else {
+            "interface"
+        }
     } else if class.is_enum() {
         "enum"
     } else {
@@ -124,7 +158,7 @@ fn print_class_with(
     if access & 0x0004 != 0 {
         modifiers.push("protected");
     }
-    if access & 0x0400 != 0 && !class.is_interface() {
+    if access & 0x0400 != 0 && !class.is_interface() && !class.is_enum() {
         modifiers.push("abstract");
     }
     if nested && access & 0x0008 != 0 {
@@ -201,7 +235,9 @@ fn print_class_with(
         });
 
     if !class.is_interface() && !class.is_record() && !class.is_enum() {
-        let rendered = if superclass.starts_with('/') || superclass.contains('/') {
+        let rendered = if class.signature.is_some() {
+            superclass
+        } else if superclass.starts_with('/') || superclass.contains('/') {
             render_descriptor(&format!("L{superclass};"), &mut printer.imports)
         } else {
             printer.imports.simple(&superclass)
@@ -214,12 +250,25 @@ fn print_class_with(
     if !interfaces.is_empty() && class.access & 0x2000 == 0 {
         let rendered = interfaces
             .iter()
-            .map(|interface| {
-                if interface.contains('/') && !interface.contains('<') {
+            .enumerate()
+            .map(|(interface_index, interface)| {
+                let rendered = if class.signature.is_some() {
+                    interface.clone()
+                } else if interface.contains('/') && !interface.contains('<') {
                     render_descriptor(&format!("L{interface};"), &mut printer.imports)
                 } else {
                     printer.imports.simple(interface.as_str())
+                };
+                let (raw, generics) = rendered
+                    .split_once('<')
+                    .map(|(raw, generics)| (raw, format!("<{generics}")))
+                    .unwrap_or((rendered.as_str(), String::new()));
+                if raw == printer.simple_name {
+                    if let Some(binary) = class.interfaces.get(interface_index) {
+                        return format!("{}{generics}", binary.replace('/', ".").replace('$', "."));
+                    }
                 }
+                rendered
             })
             .collect::<Vec<_>>()
             .join(", ");
@@ -247,7 +296,11 @@ fn print_class_with(
 
     if class.is_enum() {
         let mut constants = Vec::new();
-        for field in class.fields.iter().filter(|field| field.access & 0x4000 != 0) {
+        for field in class
+            .fields
+            .iter()
+            .filter(|field| field.access & 0x4000 != 0)
+        {
             let initializer_args = match printer.field_initializers.get(&field.name) {
                 Some(Expr::New { args, .. }) if args.len() >= 2 => args[2..].to_vec(),
                 _ => Vec::new(),
@@ -257,11 +310,30 @@ fn print_class_with(
                 .map(|argument| printer.expr(argument, 0, false))
                 .collect::<Vec<_>>()
                 .join(", ");
-            constants.push(format!("{}{}({})", INDENT, field.name, arguments));
+            let invocation = if arguments.is_empty() {
+                field.name.clone()
+            } else {
+                format!("{}({arguments})", field.name)
+            };
+            let constant_body = enum_constant_children
+                .get(constants.len())
+                .map(|child| anonymous_enum_constant_body(child, &mut printer.imports))
+                .unwrap_or_default();
+            if constant_body.trim().is_empty() {
+                constants.push(format!("{INDENT}{invocation}"));
+            } else {
+                constants.push(format!(
+                    "{INDENT}{invocation} {{\n{constant_body}{INDENT}}}"
+                ));
+            }
         }
         if !constants.is_empty() {
             let mut constant_block = constants.join(",\n");
-            constant_block.push_str(if body.trim().is_empty() { "\n" } else { ";\n\n" });
+            constant_block.push_str(if body.trim().is_empty() {
+                "\n"
+            } else {
+                ";\n\n"
+            });
             body.insert_str(0, &constant_block);
         }
     }
@@ -289,6 +361,8 @@ struct Printer<'a> {
     method_type_variables: HashSet<String>,
     class_access: u16,
     lambda_depth: usize,
+    method_return: String,
+    breakable_depth: usize,
 }
 
 impl Printer<'_> {
@@ -297,7 +371,9 @@ impl Printer<'_> {
 
         if !self.class.is_record() {
             for field in &self.class.fields {
-                if field.synthetic || field.access & 0x4000 != 0 {
+                if (field.synthetic && !field.name.starts_with("val$"))
+                    || field.access & 0x4000 != 0
+                {
                     continue;
                 }
                 out.push_str(&self.print_field(field, indent));
@@ -306,9 +382,15 @@ impl Printer<'_> {
 
         let mut first = true;
         for method in &self.class.methods {
-            if method.synthetic
+            if (method.synthetic && !method.name.starts_with("access$"))
                 || self.is_default_constructor(method)
                 || (self.class.is_record() && self.is_generated_record_member(method))
+                || (self.class.is_enum()
+                    && ((method.name == "values" && method.descriptor.starts_with("()["))
+                        || (method.name == "valueOf"
+                            && method.descriptor == "(Ljava/lang/String;)Ljava/lang/Enum;")
+                        || (method.name == "valueOf"
+                            && method.descriptor.starts_with("(Ljava/lang/String;)L"))))
             {
                 continue;
             }
@@ -357,7 +439,35 @@ impl Printer<'_> {
             let steps = jvm_ir::lower::lower(self.class, method, &instructions);
             let mut nodes = jvm_structure::structure(&steps, &[], code.bytes.len() as u16);
             fold_array_initializers(&mut nodes);
-            collect_initializers(&nodes, &mut initializers);
+            let mut method_initializers = HashMap::new();
+            collect_initializers(&nodes, &mut method_initializers);
+            let mut slot = if method.access & 0x0008 == 0 { 1 } else { 0 };
+            let mut substitutions = HashMap::new();
+            let mut parameter_slots = Vec::new();
+            for (parameter_index, width) in descriptor_widths(&method.descriptor).iter().enumerate()
+            {
+                let name = code
+                    .local_variables
+                    .iter()
+                    .find(|variable| variable.index == slot && variable.start_pc == 0)
+                    .map(|variable| variable.name.clone())
+                    .unwrap_or_else(|| format!("arg{parameter_index}"));
+                substitutions.insert(slot, Expr::Raw(name));
+                parameter_slots.push(slot);
+                slot += *width;
+            }
+            for (name, value) in method_initializers {
+                if method.name == "<init>"
+                    && parameter_slots
+                        .iter()
+                        .any(|slot| count_expr(&value, &Expr::Local(*slot)) > 0)
+                {
+                    continue;
+                }
+                initializers
+                    .entry(name)
+                    .or_insert_with(|| substitute_locals(&value, &substitutions));
+            }
             count_initializer_writes(&nodes, &mut write_counts);
         }
         initializers.retain(|name, _| write_counts.get(name).copied() == Some(1));
@@ -438,6 +548,7 @@ impl Printer<'_> {
         out.push_str(&format!("{ty} {}", field.name));
         if let Some(value) = self.field_initializers.get(&field.name).cloned() {
             let diamond = has_type_arguments(&ty);
+            let value = coerce_for_descriptor(&value, &field.descriptor);
             let value_text = self.expr(&value, 0, diamond);
             out.push_str(&format!(" = {value_text}"));
         }
@@ -514,7 +625,20 @@ impl Printer<'_> {
             out.push_str("}\n");
             return out;
         }
-        out.push_str(&method_modifiers(method.access));
+        let modifiers = method_modifiers(method.access);
+        if self.class.is_interface()
+            && method.code.is_some()
+            && method.access & (0x0008 | 0x0002) == 0
+        {
+            out.push_str(&modifiers.replace("abstract ", ""));
+            if !modifiers.is_empty() {
+                out.push_str("default ");
+            } else {
+                out.push_str("default ");
+            }
+        } else {
+            out.push_str(&modifiers);
+        }
         let method_name = if method.name == "<init>" {
             self.simple_name.clone()
         } else {
@@ -530,6 +654,7 @@ impl Printer<'_> {
                 let (params, ret) = descriptor_parts(descriptor, &mut self.imports);
                 (String::new(), params.join(", "), ret, Vec::new())
             });
+        self.method_return = result.clone();
         if throws.is_empty() {
             throws = method
                 .exceptions
@@ -538,7 +663,7 @@ impl Printer<'_> {
                 .collect();
         }
 
-        let parameters = match &method.code {
+        let mut parameter_parts = match &method.code {
             Some(code) => {
                 let types = method
                     .signature
@@ -547,13 +672,28 @@ impl Printer<'_> {
                         render_method_parameter_types(signature, &mut self.imports)
                     })
                     .unwrap_or_else(|| descriptor_parts(&method.descriptor, &mut self.imports).0);
-                let names = self.parameter_names(&method.descriptor, code, &types);
+                let mut names = self.parameter_names(&method.descriptor, code, &types);
+                if self.class.is_enum() && method.name == "<init>" && method.signature.is_some() {
+                    names = names.into_iter().skip(2).collect();
+                }
+                let inner_outer = self
+                    .class
+                    .inner_classes
+                    .iter()
+                    .find(|entry| entry.inner_class == self.class.this_class)
+                    .and_then(|entry| entry.outer_class.as_ref());
+                if method.name == "<init>"
+                    && method.signature.is_some()
+                    && inner_outer
+                        .is_some_and(|outer| method.descriptor.starts_with(&format!("(L{outer};")))
+                {
+                    names = names.into_iter().skip(1).collect();
+                }
                 types
                     .iter()
                     .zip(names)
                     .map(|(ty, name)| format!("{ty} {name}"))
                     .collect::<Vec<_>>()
-                    .join(", ")
             }
             None => {
                 let types = method
@@ -564,17 +704,43 @@ impl Printer<'_> {
                     })
                     .unwrap_or_else(|| descriptor_parts(&method.descriptor, &mut self.imports).0);
                 if types.is_empty() {
-                    raw_parameters
+                    if raw_parameters.is_empty() {
+                        Vec::new()
+                    } else {
+                        raw_parameters.split(", ").map(str::to_string).collect()
+                    }
                 } else {
                     types
                         .iter()
                         .enumerate()
                         .map(|(index, ty)| format!("{ty} arg{index}"))
                         .collect::<Vec<_>>()
-                        .join(", ")
                 }
             }
         };
+
+        if self.class.is_enum() && method.name == "<init>" && method.signature.is_none() {
+            // Without a Signature attribute, class-file enum constructors carry
+            // the hidden name/ordinal arguments.
+            parameter_parts = parameter_parts.into_iter().skip(2).collect();
+        }
+
+        let outer_class = self
+            .class
+            .inner_classes
+            .iter()
+            .find(|entry| entry.inner_class == self.class.this_class)
+            .and_then(|entry| entry.outer_class.as_ref());
+        if method.name == "<init>"
+            && self.class_access & 0x0008 == 0
+            && method.signature.is_none()
+            && outer_class
+                .is_some_and(|outer| method.descriptor.starts_with(&format!("(L{outer};")))
+        {
+            parameter_parts = parameter_parts.into_iter().skip(1).collect();
+        }
+
+        let parameters = parameter_parts.join(", ");
 
         if method.name == "<init>" {
             out.push_str(&type_parameters);
@@ -654,6 +820,12 @@ impl Printer<'_> {
             &exception_ranges,
         );
         fold_array_initializers(&mut nodes);
+        if self.class.is_enum() && method.name == "<init>" {
+            strip_enum_super_call(&mut nodes);
+        }
+        if method.name == "<init>" {
+            strip_outer_this_assignments(&mut nodes);
+        }
         if method.name == "<init>" {
             remove_initializer_assignments(&mut nodes, &self.field_initializers);
         }
@@ -717,7 +889,9 @@ impl Printer<'_> {
                         "{}while ({condition_text}) {{\n",
                         INDENT.repeat(indent)
                     ));
+                    self.breakable_depth += 1;
                     self.print_scoped_nodes(body, out, indent + 1);
+                    self.breakable_depth -= 1;
                     out.push_str(&format!("{}}}\n", INDENT.repeat(indent)));
                 }
                 Node::ForEach {
@@ -735,7 +909,9 @@ impl Printer<'_> {
                         ty,
                         self.local_name(*variable)
                     ));
+                    self.breakable_depth += 1;
                     self.print_scoped_nodes(body, out, indent + 1);
+                    self.breakable_depth -= 1;
                     out.push_str(&format!("{}}}\n", INDENT.repeat(indent)));
                 }
                 Node::TryCatch {
@@ -776,6 +952,7 @@ impl Printer<'_> {
                         "{}switch ({key_text}) {{\n",
                         INDENT.repeat(indent)
                     ));
+                    self.breakable_depth += 1;
                     for (keys, body) in cases {
                         for key in keys {
                             out.push_str(&format!("{}case {key}:\n", INDENT.repeat(indent + 1)));
@@ -787,9 +964,14 @@ impl Printer<'_> {
                     }
                     out.push_str(&format!("{}default:\n", INDENT.repeat(indent + 1)));
                     self.print_nodes(default, out, indent + 2);
+                    self.breakable_depth -= 1;
                     out.push_str(&format!("{}}}\n", INDENT.repeat(indent)));
                 }
-                Node::Break => out.push_str(&format!("{}break;\n", INDENT.repeat(indent))),
+                Node::Break => {
+                    if self.breakable_depth > 0 {
+                        out.push_str(&format!("{}break;\n", INDENT.repeat(indent)));
+                    }
+                }
                 Node::Continue => out.push_str(&format!("{}continue;\n", INDENT.repeat(indent))),
             }
         }
@@ -846,6 +1028,9 @@ impl Printer<'_> {
                                 };
                             }
                         }
+                        if let Some(local) = self.locals.get(slot) {
+                            value = coerce_for_descriptor(&value, &local.descriptor);
+                        }
                         let value_text = self.expr(&value, 0, has_type_arguments(&ty));
                         out.push_str(&format!("{padding}{ty} {name} = {value_text};\n"));
                     } else if let Expr::Bin(operator, left, right) = value {
@@ -865,29 +1050,44 @@ impl Printer<'_> {
                             let right_text = self.expr(right, 0, false);
                             out.push_str(&format!("{padding}{name} {symbol} {right_text};\n"));
                         } else {
-                            let value_text = self.expr(value, 0, false);
+                            let value = self
+                                .locals
+                                .get(slot)
+                                .map(|local| coerce_for_descriptor(value, &local.descriptor))
+                                .unwrap_or_else(|| value.clone());
+                            let value_text = self.expr(&value, 0, false);
                             out.push_str(&format!("{padding}{name} = {value_text};\n"));
                         }
                     } else {
-                        let value_text = self.expr(value, 0, false);
+                        let value = self
+                            .locals
+                            .get(slot)
+                            .map(|local| coerce_for_descriptor(value, &local.descriptor))
+                            .unwrap_or_else(|| value.clone());
+                        let value_text = self.expr(&value, 0, false);
                         out.push_str(&format!("{padding}{name} = {value_text};\n"));
                     }
                 }
                 AssignTarget::Field {
                     owner,
                     name,
+                    desc,
                     is_static,
                     receiver,
-                    ..
                 } => {
-                    let value_text = self.expr(value, 0, false);
+                    let value = coerce_for_descriptor(value, desc);
+                    let value_text = self.expr(&value, 0, false);
                     let prefix = if *is_static {
                         format!("{}.", self.imports.simple(owner.as_str()))
                     } else {
                         match receiver.as_deref() {
                             Some(Expr::Local(0)) if self.instance => "this.".to_string(),
-                        Some(Expr::Const(IConst::Int(0))) if self.instance => "this.".to_string(),
-                            Some(Expr::Const(IConst::Int(0))) if self.instance => "this.".to_string(),
+                            Some(Expr::Const(IConst::Int(0))) if self.instance => {
+                                "this.".to_string()
+                            }
+                            Some(Expr::Const(IConst::Int(0))) if self.instance => {
+                                "this.".to_string()
+                            }
                             None => "this.".to_string(),
                             Some(receiver) => format!("{}.", self.expr(receiver, 15, false)),
                         }
@@ -895,7 +1095,13 @@ impl Printer<'_> {
                     out.push_str(&format!("{padding}{prefix}{name} = {value_text};\n"));
                 }
                 AssignTarget::Array { array, index, .. } => {
-                    let array_text = self.expr(array, 15, false);
+                    let mut array_text = self.expr(array, 15, false);
+                    if matches!(
+                        array.as_ref(),
+                        Expr::NewArray { .. } | Expr::ArrayInitializer { .. }
+                    ) {
+                        array_text = format!("({array_text})");
+                    }
                     let index_text = self.expr(index, 0, false);
                     let value_text = self.expr(value, 0, false);
                     out.push_str(&format!(
@@ -915,7 +1121,12 @@ impl Printer<'_> {
             }
             Stmt::Return(value) => match value {
                 Some(value) => {
-                    let text = self.expr(value, 0, false);
+                    let value = if self.method_return == "boolean" {
+                        coerce_boolean_constants(value)
+                    } else {
+                        value.clone()
+                    };
+                    let text = self.expr(&value, 0, false);
                     out.push_str(&format!("{padding}return {text};\n"));
                 }
                 None => out.push_str(&format!("{padding}return;\n")),
@@ -1087,6 +1298,11 @@ impl Printer<'_> {
         let rendered_bodies = bodies
             .iter()
             .map(|body| substitute_locals(body, &substitutions))
+            .map(|body| {
+                desc.rsplit_once(')')
+                    .map(|(_, result)| coerce_for_descriptor(&body, result))
+                    .unwrap_or(body)
+            })
             .map(|body| self.expr(&body, 0, false))
             .collect::<Vec<_>>();
         self.lambda_depth -= 1;
@@ -1121,6 +1337,20 @@ impl Printer<'_> {
             Expr::Field {
                 owner,
                 name,
+                desc,
+                receiver,
+                ..
+            } if name == "this$0" => {
+                let _ = receiver;
+                let outer = desc
+                    .strip_prefix('L')
+                    .and_then(|desc| desc.strip_suffix(';'))
+                    .unwrap_or(owner);
+                (15, format!("{}.this", self.imports.simple(outer)))
+            }
+            Expr::Field {
+                owner,
+                name,
                 is_static,
                 receiver,
                 ..
@@ -1138,9 +1368,15 @@ impl Printer<'_> {
                 (15, format!("{prefix}{name}"))
             }
             Expr::ArrayLoad { array, index, .. } => {
-                let array = self.expr(array, 15, false);
+                let mut array_text = self.expr(array, 15, false);
+                if matches!(
+                    array.as_ref(),
+                    Expr::NewArray { .. } | Expr::ArrayInitializer { .. }
+                ) {
+                    array_text = format!("({array_text})");
+                }
                 let index = self.expr(index, 0, false);
-                (15, format!("{array}[{index}]"))
+                (15, format!("{array_text}[{index}]"))
             }
             Expr::ArrayLength(array) => {
                 let array = self.expr(array, 15, false);
@@ -1183,6 +1419,16 @@ impl Printer<'_> {
                         inner
                     };
                     (14, text)
+                } else if matches!(&**right, Expr::Const(IConst::Int(0)))
+                    && descriptor_of(left, &self.locals).as_deref() == Some("Z")
+                {
+                    let inner = self.expr(left, 14, false);
+                    let text = if *op == CmpOp::Eq {
+                        format!("!{inner}")
+                    } else {
+                        inner
+                    };
+                    (14, text)
                 } else {
                     let symbol = match op {
                         CmpOp::Eq => "==",
@@ -1213,10 +1459,21 @@ impl Printer<'_> {
                 let rendered = self.imports.simple(ty.as_str());
                 (9, format!("{inner} instanceof {rendered}"))
             }
-            Expr::New { ty, args } => {
+            Expr::New { ty, desc, args } => {
                 let rendered = self.imports.simple(ty.as_str());
                 let generic = if diamond { "<>" } else { "" };
-                let arguments = self.expressions(args);
+                let parameter_types = method_parameter_descriptors(desc);
+                let coerced: Vec<Expr> = args
+                    .iter()
+                    .enumerate()
+                    .map(|(index, argument)| {
+                        parameter_types
+                            .get(index)
+                            .map(|descriptor| coerce_for_descriptor(argument, descriptor))
+                            .unwrap_or_else(|| argument.clone())
+                    })
+                    .collect();
+                let arguments = self.expressions(&coerced);
                 (15, format!("new {rendered}{generic}({arguments})"))
             }
             Expr::ArrayInitializer { ty, values } => {
@@ -1227,33 +1484,44 @@ impl Printer<'_> {
                 } else {
                     ty.clone()
                 };
-                let values = self.expressions(values);
+                let element_descriptor = match element.as_str() {
+                    "boolean" => "Z",
+                    "char" => "C",
+                    "byte" => "B",
+                    "short" => "S",
+                    _ => "",
+                };
+                let coerced: Vec<Expr> = values
+                    .iter()
+                    .map(|value| coerce_for_descriptor(value, element_descriptor))
+                    .collect();
+                let values = self.expressions(&coerced);
                 (15, format!("new {element}[]{{{values}}}"))
             }
             Expr::NewArray { ty, dimensions } => {
-                let mut base_ty = ty.as_str();
-                for _ in 0..dimensions.len().saturating_sub(1) {
-                    if let Some(rest) = base_ty.strip_prefix('[') {
-                        base_ty = rest;
-                    }
-                }
-                let element = if base_ty.starts_with('[') || base_ty.starts_with('L') {
+                let array_depth = ty.bytes().take_while(|byte| *byte == b'[').count();
+                let base_ty = &ty[array_depth..];
+                let element = if base_ty.starts_with('L') {
                     render_descriptor(base_ty, &mut self.imports)
+                } else if base_ty.len() == 1 && ty.starts_with('[') {
+                    primitive(base_ty.as_bytes()[0])
                 } else if base_ty.contains('/') {
                     self.imports.simple(base_ty)
                 } else {
                     base_ty.to_string()
                 };
-                let dimensions = dimensions
+                let dimensions_text = dimensions
                     .iter()
                     .map(|dimension| self.expr(dimension, 0, false))
                     .collect::<Vec<_>>()
                     .join("][");
-                (15, format!("new {element}[{dimensions}]"))
+                let trailing = "[]".repeat((array_depth + 1).saturating_sub(dimensions.len()));
+                (15, format!("new {element}[{dimensions_text}]{trailing}"))
             }
             Expr::Invoke {
                 owner,
                 name,
+                desc,
                 args,
                 receiver,
                 ..
@@ -1263,7 +1531,20 @@ impl Printer<'_> {
                 } else {
                     "super"
                 };
-                let arguments = self.expressions(args);
+                let outer_class = self
+                    .class
+                    .inner_classes
+                    .iter()
+                    .find(|entry| entry.inner_class == self.class.this_class)
+                    .and_then(|entry| entry.outer_class.as_ref());
+                let hides_outer_argument = owner == &self.class.this_class
+                    && outer_class.is_some_and(|outer| desc.starts_with(&format!("(L{outer};")));
+                let visible_args = if hides_outer_argument && !args.is_empty() {
+                    &args[1..]
+                } else {
+                    args
+                };
+                let arguments = self.expressions(visible_args);
                 (15, format!("{keyword}({arguments})"))
             }
             Expr::Invoke {
@@ -1300,12 +1581,23 @@ impl Printer<'_> {
             Expr::Invoke {
                 owner,
                 name,
+                desc,
                 args,
                 is_static,
                 receiver,
-                ..
             } => {
-                let arguments = self.expressions(args);
+                let parameter_types = method_parameter_descriptors(desc);
+                let coerced_args: Vec<Expr> = args
+                    .iter()
+                    .enumerate()
+                    .map(|(index, argument)| {
+                        parameter_types
+                            .get(index)
+                            .map(|descriptor| coerce_for_descriptor(argument, descriptor))
+                            .unwrap_or_else(|| argument.clone())
+                    })
+                    .collect();
+                let arguments = self.expressions(&coerced_args);
                 let target = if *is_static {
                     self.imports.simple(owner.as_str())
                 } else {
@@ -1381,6 +1673,153 @@ impl Printer<'_> {
             IConst::Class(name) => format!("{}.class", self.imports.simple(name.as_str())),
             IConst::Null => "null".to_string(),
             IConst::Bool(value) => value.to_string(),
+        }
+    }
+}
+
+fn anonymous_enum_constant_body(class: &ClassFile, imports: &mut Imports) -> String {
+    let package = package_of(class);
+    let mut printer = Printer {
+        class,
+        imports,
+        package,
+        simple_name: class
+            .this_class
+            .rsplit('/')
+            .next()
+            .unwrap_or("Anonymous")
+            .to_string(),
+        locals: HashMap::new(),
+        local_variants: HashMap::new(),
+        local_variant_cursor: HashMap::new(),
+        declared: HashSet::new(),
+        ever_declared: HashSet::new(),
+        instance: true,
+        field_initializers: HashMap::new(),
+        type_variables: class_type_variables(class),
+        method_type_variables: HashSet::new(),
+        class_access: class.access,
+        lambda_depth: 0,
+        method_return: String::new(),
+        breakable_depth: 0,
+    };
+    let mut out = String::new();
+    let mut first = true;
+    for method in &class.methods {
+        if method.synthetic || matches!(method.name.as_str(), "<init>" | "<clinit>") {
+            continue;
+        }
+        if !first {
+            out.push('\n');
+        }
+        first = false;
+        out.push_str(&printer.print_method(method, 2));
+    }
+    out
+}
+
+fn coerce_boolean_constants(expression: &Expr) -> Expr {
+    coerce_for_descriptor(expression, "Z")
+}
+
+fn coerce_for_descriptor(expression: &Expr, descriptor: &str) -> Expr {
+    match descriptor {
+        "Z" | "boolean" => match expression {
+            Expr::Const(IConst::Int(0)) => Expr::Const(IConst::Bool(false)),
+            Expr::Const(IConst::Int(1)) => Expr::Const(IConst::Bool(true)),
+            Expr::Ternary {
+                condition,
+                then,
+                otherwise,
+            } => Expr::Ternary {
+                condition: condition.clone(),
+                then: Box::new(coerce_for_descriptor(then, descriptor)),
+                otherwise: Box::new(coerce_for_descriptor(otherwise, descriptor)),
+            },
+            _ => expression.clone(),
+        },
+        "C" | "char" => match expression {
+            Expr::Const(IConst::Int(_)) => Expr::Cast {
+                expr: Box::new(expression.clone()),
+                ty: "char".to_string(),
+            },
+            Expr::Ternary {
+                condition,
+                then,
+                otherwise,
+            } => Expr::Ternary {
+                condition: condition.clone(),
+                then: Box::new(coerce_for_descriptor(then, descriptor)),
+                otherwise: Box::new(coerce_for_descriptor(otherwise, descriptor)),
+            },
+            _ => expression.clone(),
+        },
+        "B" | "byte" | "S" | "short" => match expression {
+            Expr::Const(IConst::Int(_)) => Expr::Cast {
+                expr: Box::new(expression.clone()),
+                ty: if matches!(descriptor, "B" | "byte") {
+                    "byte"
+                } else {
+                    "short"
+                }
+                .to_string(),
+            },
+            _ => expression.clone(),
+        },
+        _ => expression.clone(),
+    }
+}
+
+fn method_parameter_descriptors(descriptor: &str) -> Vec<String> {
+    let bytes = descriptor.as_bytes();
+    let mut result = Vec::new();
+    let mut pos = 1;
+    while pos < bytes.len() && bytes[pos] != b')' {
+        let start = pos;
+        while bytes.get(pos) == Some(&b'[') {
+            pos += 1;
+        }
+        if bytes.get(pos) == Some(&b'L') {
+            while pos < bytes.len() && bytes[pos] != b';' {
+                pos += 1;
+            }
+            pos += 1;
+        } else {
+            pos += 1;
+        }
+        if pos <= bytes.len() {
+            result.push(descriptor[start..pos].to_string());
+        }
+    }
+    result
+}
+
+fn strip_enum_super_call(nodes: &mut [Node]) {
+    for node in nodes {
+        if let Node::Simple(statements) = node {
+            if matches!(
+                statements.first(),
+                Some(Stmt::Expression(Expr::Invoke { name, .. })) if name == "<init>"
+            ) {
+                statements.remove(0);
+            }
+            return;
+        }
+    }
+}
+
+fn strip_outer_this_assignments(nodes: &mut [Node]) {
+    for node in nodes {
+        if let Node::Simple(statements) = node {
+            statements.retain(|statement| {
+                !matches!(
+                    statement,
+                    Stmt::Assign {
+                        target: AssignTarget::Field { name, .. },
+                        ..
+                    } if name == "this$0"
+                )
+            });
         }
     }
 }
@@ -1596,8 +2035,9 @@ fn substitute_locals(expression: &Expr, substitutions: &HashMap<u16, Expr>) -> E
             expr: boxed(expr),
             ty: ty.clone(),
         },
-        Expr::New { ty, args } => Expr::New {
+        Expr::New { ty, desc, args } => Expr::New {
             ty: ty.clone(),
+            desc: desc.clone(),
             args: args.iter().map(sub).collect(),
         },
         Expr::NewArray { ty, dimensions } => Expr::NewArray {
@@ -1661,7 +2101,10 @@ fn descriptor_of(expression: &Expr, locals: &HashMap<u16, LocalInfo>) -> Option<
         }
         Expr::Invoke { desc, .. } => desc.rsplit_once(')')?.1.to_string(),
         Expr::Field { desc, .. } => desc.clone(),
-        Expr::ArrayLoad { desc, .. } => desc.clone(),
+        Expr::ArrayLoad { array, desc, .. } => descriptor_of(array, locals)
+            .filter(|array_desc| array_desc.starts_with('['))
+            .map(|array_desc| array_desc[1..].to_string())
+            .unwrap_or_else(|| desc.clone()),
         Expr::ArrayLength(_) => "I".to_string(),
         Expr::Cast { ty, .. } => type_to_descriptor(ty),
         Expr::New { ty, .. } => format!("L{ty};"),
@@ -1772,7 +2215,6 @@ fn collect_initializers(nodes: &[Node], out: &mut HashMap<String, Expr>) {
         }
     }
 }
-
 
 fn count_initializer_writes(nodes: &[Node], counts: &mut HashMap<String, usize>) {
     for node in nodes {
@@ -2037,15 +2479,17 @@ fn count_expr(expression: &Expr, needle: &Expr) -> usize {
                 .iter()
                 .map(|dimension| count_expr(dimension, needle))
                 .sum(),
-            Expr::ArrayInitializer { values, .. } => values
-                .iter()
-                .map(|value| count_expr(value, needle))
-                .sum(),
+            Expr::ArrayInitializer { values, .. } => {
+                values.iter().map(|value| count_expr(value, needle)).sum()
+            }
             Expr::Invoke { receiver, args, .. } => {
                 receiver
                     .as_deref()
                     .map_or(0, |receiver| count_expr(receiver, needle))
-                    + args.iter().map(|arg| count_expr(arg, needle)).sum::<usize>()
+                    + args
+                        .iter()
+                        .map(|arg| count_expr(arg, needle))
+                        .sum::<usize>()
             }
             Expr::Lambda { captures, .. } => captures
                 .iter()
@@ -2160,9 +2604,11 @@ fn descriptor_widths(descriptor: &str) -> Vec<u16> {
     let mut widths = Vec::new();
     while pos < bytes.len() && bytes[pos] != b')' {
         let start = pos;
+        let array_start = pos;
         while bytes[pos] == b'[' {
             pos += 1;
         }
+        let is_array = pos != array_start;
         let base = bytes.get(pos).copied().unwrap_or(b'L');
         if base == b'L' {
             while pos < bytes.len() && bytes[pos] != b';' {
@@ -2172,7 +2618,11 @@ fn descriptor_widths(descriptor: &str) -> Vec<u16> {
         } else {
             pos += 1;
         }
-        widths.push(if base == b'J' || base == b'D' { 2 } else { 1 });
+        widths.push(if !is_array && (base == b'J' || base == b'D') {
+            2
+        } else {
+            1
+        });
         if pos == start {
             break;
         }

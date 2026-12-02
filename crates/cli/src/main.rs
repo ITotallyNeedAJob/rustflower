@@ -7,7 +7,11 @@ use clap::{Parser, Subcommand, ValueEnum};
 use jvm_codec::{ClassFile, Strictness};
 
 #[derive(Parser)]
-#[command(name = "rustflower", version, about = "A Rust Java decompiler with signature sanitizing")]
+#[command(
+    name = "rustflower",
+    version,
+    about = "A Rust Java decompiler with signature sanitizing"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -70,7 +74,10 @@ fn collect_classes(input: &Path) -> Result<Vec<PathBuf>> {
         let path = entry?.path();
         if path.is_dir() {
             files.extend(collect_classes(&path)?);
-        } else if path.extension().is_some_and(|extension| extension == "class") {
+        } else if path
+            .extension()
+            .is_some_and(|extension| extension == "class")
+        {
             files.push(path);
         }
     }
@@ -113,7 +120,20 @@ fn decompile(input: &Path, _mode: Mode, out: &Path) -> Result<()> {
     let mut children: HashMap<usize, Vec<usize>> = HashMap::new();
     let mut is_child = HashSet::new();
     for (index, class) in classes.iter().enumerate() {
-        if let Some(outer) = outer_of.get(&class.this_class) {
+        let inferred_outer = class
+            .this_class
+            .rsplit_once('$')
+            .filter(|(_, inner)| {
+                !inner.is_empty() && inner.bytes().all(|byte| byte.is_ascii_digit())
+            })
+            .map(|(outer, _)| outer.to_string())
+            .filter(|outer| {
+                by_name
+                    .get(outer)
+                    .is_some_and(|outer_index| classes[*outer_index].is_enum())
+            });
+        let outer = outer_of.get(&class.this_class).or(inferred_outer.as_ref());
+        if let Some(outer) = outer {
             if let Some(&outer_index) = by_name.get(outer) {
                 children.entry(outer_index).or_default().push(index);
                 is_child.insert(index);
@@ -128,10 +148,13 @@ fn decompile(input: &Path, _mode: Mode, out: &Path) -> Result<()> {
             continue;
         }
         let class = &classes[index];
-        let nested: Vec<&ClassFile> = children
-            .get(&index)
-            .map(|indices| indices.iter().map(|child| &classes[*child]).collect())
-            .unwrap_or_default();
+        let mut nested: HashMap<String, Vec<&ClassFile>> = HashMap::new();
+        for (outer, indices) in &children {
+            nested.insert(
+                classes[*outer].this_class.clone(),
+                indices.iter().map(|child| &classes[*child]).collect(),
+            );
+        }
         let source = jvm_print::print_class(class, &nested, false);
         let package = class
             .this_class
@@ -171,7 +194,13 @@ fn clean(input: &Path, output: &Path, policy: CleanMode) -> Result<()> {
             .signature
             .as_deref()
             .and_then(|signature| jvm_descriptor::parse_class_signature(signature).ok())
-            .map(|parsed| parsed.type_parameters.into_iter().map(|parameter| parameter.name).collect())
+            .map(|parsed| {
+                parsed
+                    .type_parameters
+                    .into_iter()
+                    .map(|parameter| parameter.name)
+                    .collect()
+            })
             .unwrap_or_default();
 
         let mut diagnostics = Vec::new();

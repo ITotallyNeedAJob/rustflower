@@ -11,6 +11,7 @@ use crate::expr::*;
 
 const STATIC: u16 = 0x0008;
 
+#[derive(Clone)]
 pub struct Step {
     pub insn: Insn,
     pub cond: Option<Expr>,
@@ -244,7 +245,12 @@ fn concat_expression(
     Some(result)
 }
 
-fn lambda_expression(class: &ClassFile, bootstrap_index: u16, sam_desc: &str, captures: Vec<Expr>) -> Option<Expr> {
+fn lambda_expression(
+    class: &ClassFile,
+    bootstrap_index: u16,
+    sam_desc: &str,
+    captures: Vec<Expr>,
+) -> Option<Expr> {
     let bootstrap = class.bootstrap_methods.get(bootstrap_index as usize)?;
     let CpEntry::MethodHandle(_, reference) = class.constant_pool.get(bootstrap.method_ref).ok()?
     else {
@@ -282,439 +288,634 @@ fn pop(stack: &mut Vec<Expr>) -> Expr {
     stack.pop().unwrap_or(Expr::Raw("<stack-underflow>".into()))
 }
 
-pub fn lower(class: &ClassFile, method: &MethodInfo, insns: &[Insn]) -> Vec<Step> {
-    let _ = method.access & STATIC;
-    let mut stack: Vec<Expr> = Vec::new();
-    let mut steps = Vec::with_capacity(insns.len());
-
-    for insn in insns {
-        let op = if insn.op == 196 {
-            insn.operands.first().copied().unwrap_or(0) as u8
-        } else {
-            insn.op
-        };
-        let index = insn.operands.first().copied().unwrap_or(0) as u16;
-        let mut emitted = Vec::new();
-        let mut cond = None;
-        let mut key = None;
-        let exception_handler_start = method.code.as_ref().is_some_and(|code| {
-            code.exception_table
-                .iter()
-                .any(|handler| handler.handler_pc == insn.offset)
-        });
-        if exception_handler_start {
-            stack.clear();
-            if (54..=78).contains(&op) {
-                stack.push(Expr::Local(local_index(insn)));
-            }
+fn transfer(
+    class: &ClassFile,
+    method: &MethodInfo,
+    insn: &Insn,
+    stack: &mut Vec<Expr>,
+) -> (Vec<Stmt>, Option<Expr>, Option<Expr>) {
+    let op = if insn.op == 196 {
+        insn.operands.first().copied().unwrap_or(0) as u8
+    } else {
+        insn.op
+    };
+    let index = insn.operands.first().copied().unwrap_or(0) as u16;
+    let mut emitted = Vec::new();
+    let mut cond = None;
+    let mut key = None;
+    let exception_handler_start = method.code.as_ref().is_some_and(|code| {
+        code.exception_table
+            .iter()
+            .any(|handler| handler.handler_pc == insn.offset)
+    });
+    if exception_handler_start {
+        stack.clear();
+        if (54..=78).contains(&op) {
+            stack.push(Expr::Local(local_index(insn)));
         }
+    }
 
-        match op {
-            0 => {}
-            1 => stack.push(Expr::Const(Const::Null)),
-            2..=8 => stack.push(Expr::Const(Const::Int(op as i32 - 3))),
-            9 => stack.push(Expr::Const(Const::Long(0))),
-            10 => stack.push(Expr::Const(Const::Long(1))),
-            11 => stack.push(Expr::Const(Const::Float(0.0))),
-            12 => stack.push(Expr::Const(Const::Float(1.0))),
-            13 => stack.push(Expr::Const(Const::Float(2.0))),
-            14 => stack.push(Expr::Const(Const::Double(0.0))),
-            15 => stack.push(Expr::Const(Const::Double(1.0))),
-            16 => stack.push(Expr::Const(Const::Int(index as i8 as i32))),
-            17 => stack.push(Expr::Const(Const::Int(index as i16 as i32))),
-            18 | 19 | 20 => stack.push(literal(class, index)),
-            21..=45 => stack.push(Expr::Local(local_index(insn))),
-            46..=53 => {
-                let index = pop(&mut stack);
-                let array = pop(&mut stack);
-                stack.push(Expr::ArrayLoad {
+    match op {
+        0 => {}
+        1 => stack.push(Expr::Const(Const::Null)),
+        2..=8 => stack.push(Expr::Const(Const::Int(op as i32 - 3))),
+        9 => stack.push(Expr::Const(Const::Long(0))),
+        10 => stack.push(Expr::Const(Const::Long(1))),
+        11 => stack.push(Expr::Const(Const::Float(0.0))),
+        12 => stack.push(Expr::Const(Const::Float(1.0))),
+        13 => stack.push(Expr::Const(Const::Float(2.0))),
+        14 => stack.push(Expr::Const(Const::Double(0.0))),
+        15 => stack.push(Expr::Const(Const::Double(1.0))),
+        16 => stack.push(Expr::Const(Const::Int(index as i8 as i32))),
+        17 => stack.push(Expr::Const(Const::Int(index as i16 as i32))),
+        18 | 19 | 20 => stack.push(literal(class, index)),
+        21..=45 => stack.push(Expr::Local(local_index(insn))),
+        46..=53 => {
+            let index = pop(stack);
+            let array = pop(stack);
+            stack.push(Expr::ArrayLoad {
+                array: Box::new(array),
+                index: Box::new(index),
+                desc: array_load_descriptor(op).to_string(),
+            });
+        }
+        54..=78 => {
+            let value = pop(stack);
+            emitted.push(Stmt::Assign {
+                target: AssignTarget::Local(local_index(insn)),
+                value,
+            });
+        }
+        79..=86 => {
+            let value = pop(stack);
+            let index = pop(stack);
+            let array = pop(stack);
+            emitted.push(Stmt::Assign {
+                target: AssignTarget::Array {
                     array: Box::new(array),
                     index: Box::new(index),
-                    desc: array_load_descriptor(op).to_string(),
-                });
+                    desc: array_store_descriptor(op).to_string(),
+                },
+                value,
+            });
+        }
+        87 => {
+            let value = pop(stack);
+            if matches!(value, Expr::Invoke { .. }) {
+                emitted.push(Stmt::Expression(value));
             }
-            54..=78 => {
-                let value = pop(&mut stack);
-                emitted.push(Stmt::Assign {
-                    target: AssignTarget::Local(local_index(insn)),
-                    value,
-                });
-            }
-            79..=86 => {
-                let value = pop(&mut stack);
-                let index = pop(&mut stack);
-                let array = pop(&mut stack);
-                emitted.push(Stmt::Assign {
-                    target: AssignTarget::Array {
-                        array: Box::new(array),
-                        index: Box::new(index),
-                        desc: array_store_descriptor(op).to_string(),
-                    },
-                    value,
-                });
-            }
-            87 => {
-                let value = pop(&mut stack);
+        }
+        88 => {
+            for _ in 0..2 {
+                let value = pop(stack);
                 if matches!(value, Expr::Invoke { .. }) {
                     emitted.push(Stmt::Expression(value));
                 }
             }
-            88 => {
-                for _ in 0..2 {
-                    let value = pop(&mut stack);
-                    if matches!(value, Expr::Invoke { .. }) {
-                        emitted.push(Stmt::Expression(value));
-                    }
-                }
+        }
+        89 => {
+            let top = pop(stack);
+            stack.push(top.clone());
+            stack.push(top);
+        }
+        90 => {
+            let a = pop(stack);
+            let b = pop(stack);
+            stack.push(a.clone());
+            stack.push(b);
+            stack.push(a);
+        }
+        91 => {
+            let a = pop(stack);
+            let b = pop(stack);
+            let c = pop(stack);
+            stack.push(a.clone());
+            stack.push(c);
+            stack.push(b);
+            stack.push(a);
+        }
+        92 => {
+            let a = pop(stack);
+            let b = pop(stack);
+            stack.push(b.clone());
+            stack.push(a.clone());
+            stack.push(b);
+            stack.push(a);
+        }
+        93 => {
+            let a = pop(stack);
+            let b = pop(stack);
+            let c = pop(stack);
+            stack.push(b.clone());
+            stack.push(a.clone());
+            stack.push(c);
+            stack.push(b);
+            stack.push(a);
+        }
+        94 => {
+            let a = pop(stack);
+            let b = pop(stack);
+            let c = pop(stack);
+            let d = pop(stack);
+            stack.push(b.clone());
+            stack.push(a.clone());
+            stack.push(d);
+            stack.push(c);
+            stack.push(b);
+            stack.push(a);
+        }
+        95 => {
+            let a = pop(stack);
+            let b = pop(stack);
+            stack.push(a);
+            stack.push(b);
+        }
+        96..=131 => {
+            if let Some(operator) = bin_op(op) {
+                let right = pop(stack);
+                let left = pop(stack);
+                stack.push(Expr::Bin(operator, Box::new(left), Box::new(right)));
+            } else {
+                let value = pop(stack);
+                stack.push(Expr::BitNot(Box::new(value)));
             }
-            89 => {
-                let top = pop(&mut stack);
-                stack.push(top.clone());
-                stack.push(top);
-            }
-            90 => {
-                let a = pop(&mut stack);
-                let b = pop(&mut stack);
-                stack.push(a.clone());
-                stack.push(b);
-                stack.push(a);
-            }
-            91 => {
-                let a = pop(&mut stack);
-                let b = pop(&mut stack);
-                let c = pop(&mut stack);
-                stack.push(a.clone());
-                stack.push(c);
-                stack.push(b);
-                stack.push(a);
-            }
-            92 => {
-                let a = pop(&mut stack);
-                let b = pop(&mut stack);
-                stack.push(b.clone());
-                stack.push(a.clone());
-                stack.push(b);
-                stack.push(a);
-            }
-            93 => {
-                let a = pop(&mut stack);
-                let b = pop(&mut stack);
-                let c = pop(&mut stack);
-                stack.push(b.clone());
-                stack.push(a.clone());
-                stack.push(c);
-                stack.push(b);
-                stack.push(a);
-            }
-            94 => {
-                let a = pop(&mut stack);
-                let b = pop(&mut stack);
-                let c = pop(&mut stack);
-                let d = pop(&mut stack);
-                stack.push(b.clone());
-                stack.push(a.clone());
-                stack.push(d);
-                stack.push(c);
-                stack.push(b);
-                stack.push(a);
-            }
-            95 => {
-                let a = pop(&mut stack);
-                let b = pop(&mut stack);
-                stack.push(a);
-                stack.push(b);
-            }
-            96..=131 => {
-                if let Some(operator) = bin_op(op) {
-                    let right = pop(&mut stack);
-                    let left = pop(&mut stack);
-                    stack.push(Expr::Bin(operator, Box::new(left), Box::new(right)));
-                } else {
-                    let value = pop(&mut stack);
-                    stack.push(Expr::BitNot(Box::new(value)));
-                }
-            }
-            132 => {
-                emitted.push(Stmt::Increment {
-                    local: index,
-                    delta: insn.operands.get(1).copied().unwrap_or(1) as i32,
-                });
-            }
-            133..=147 => {
-                let value = pop(&mut stack);
-                stack.push(Expr::Cast {
-                    expr: Box::new(value),
-                    ty: cast_type(op).unwrap_or("int").to_string(),
-                });
-            }
-            148..=152 => {
-                let right = pop(&mut stack);
-                let left = pop(&mut stack);
-                stack.push(Expr::Bin(BinOp::Sub, Box::new(left), Box::new(right)));
-            }
-            153..=158 => {
-                let value = pop(&mut stack);
-                let boolean_value = match &value {
-                    Expr::InstanceOf { .. } | Expr::Cmp { .. } => true,
-                    Expr::Invoke { desc, .. } => desc.ends_with(")Z"),
-                    _ => false,
-                };
-                let operator = match op {
-                    153 => CmpOp::Eq,
-                    154 => CmpOp::Ne,
-                    155 => CmpOp::Lt,
-                    156 => CmpOp::Ge,
-                    157 => CmpOp::Gt,
-                    _ => CmpOp::Le,
-                };
-                cond = Some(if boolean_value && (op == 153 || op == 154) {
-                    if op == 153 {
-                        Expr::Cmp {
-                            op: CmpOp::Eq,
-                            left: Box::new(value),
-                            right: Box::new(Expr::Const(Const::Bool(false))),
-                            reference: false,
-                        }
-                    } else {
-                        value
-                    }
-                } else {
+        }
+        132 => {
+            emitted.push(Stmt::Increment {
+                local: index,
+                delta: insn.operands.get(1).copied().unwrap_or(1) as i32,
+            });
+        }
+        133..=147 => {
+            let value = pop(stack);
+            stack.push(Expr::Cast {
+                expr: Box::new(value),
+                ty: cast_type(op).unwrap_or("int").to_string(),
+            });
+        }
+        148..=152 => {
+            let right = pop(stack);
+            let left = pop(stack);
+            stack.push(Expr::Bin(BinOp::Sub, Box::new(left), Box::new(right)));
+        }
+        153..=158 => {
+            let value = pop(stack);
+            let boolean_value = match &value {
+                Expr::InstanceOf { .. } | Expr::Cmp { .. } => true,
+                Expr::Invoke { desc, .. } => desc.ends_with(")Z"),
+                _ => false,
+            };
+            let operator = match op {
+                153 => CmpOp::Eq,
+                154 => CmpOp::Ne,
+                155 => CmpOp::Lt,
+                156 => CmpOp::Ge,
+                157 => CmpOp::Gt,
+                _ => CmpOp::Le,
+            };
+            cond = Some(if boolean_value && (op == 153 || op == 154) {
+                if op == 153 {
                     Expr::Cmp {
-                        op: operator,
+                        op: CmpOp::Eq,
                         left: Box::new(value),
-                        right: Box::new(Expr::Const(Const::Int(0))),
+                        right: Box::new(Expr::Const(Const::Bool(false))),
                         reference: false,
                     }
-                });
-            }
-            159..=166 => {
-                let right = pop(&mut stack);
-                let left = pop(&mut stack);
-                let operator = match op {
-                    159 | 165 => CmpOp::Eq,
-                    160 | 166 => CmpOp::Ne,
-                    161 => CmpOp::Lt,
-                    162 => CmpOp::Ge,
-                    163 => CmpOp::Gt,
-                    _ => CmpOp::Le,
-                };
-                cond = Some(Expr::Cmp {
-                    op: operator,
-                    left: Box::new(left),
-                    right: Box::new(right),
-                    reference: op >= 165,
-                });
-            }
-            167 | 200 => {}
-            168 | 169 | 201 => {
-                emitted.push(Stmt::Nop);
-            }
-            170 | 171 => {
-                key = Some(pop(&mut stack));
-            }
-            172..=176 => {
-                let value = pop(&mut stack);
-                emitted.push(Stmt::Return(Some(value)));
-            }
-            177 => emitted.push(Stmt::Return(None)),
-            178 | 180 => {
-                let (owner, name, desc) = class.constant_pool.member_ref(index).unwrap_or_default();
-                let receiver = if op == 180 {
-                    Some(Box::new(pop(&mut stack)))
                 } else {
-                    None
-                };
-                stack.push(Expr::Field {
-                    owner,
-                    name,
-                    desc,
-                    is_static: op == 178,
-                    receiver,
-                });
-            }
-            179 | 181 => {
-                let value = pop(&mut stack);
-                let (owner, name, desc) = class.constant_pool.member_ref(index).unwrap_or_default();
-                let receiver = if op == 181 {
-                    Some(Box::new(pop(&mut stack)))
-                } else {
-                    None
-                };
-                let target = AssignTarget::Field {
-                    owner,
-                    name,
-                    desc,
-                    is_static: op == 179,
-                    receiver,
-                };
-                emitted.push(Stmt::Assign { target, value });
-            }
-            182..=186 => {
-                let (owner, name, desc, bootstrap) = if op == 186 {
-                    let (bootstrap, dyn_name, dyn_desc) = class
-                        .constant_pool
-                        .invoke_dynamic(index)
-                        .unwrap_or((0, "<indy>".into(), "()V".into()));
-                    ("<indy>".to_string(), dyn_name, dyn_desc, Some(bootstrap))
-                } else {
-                    let (owner, name, desc) =
-                        class.constant_pool.member_ref(index).unwrap_or_default();
-                    (owner, name, desc, None)
-                };
-                let (parameters, has_return) = method_signature_parts(&desc);
-                let mut args = Vec::new();
-                for _ in parameters {
-                    args.push(pop(&mut stack));
+                    value
                 }
-                args.reverse();
-                let is_static = op == 184 || op == 186;
-                let receiver = if is_static {
-                    None
-                } else {
-                    Some(pop(&mut stack))
-                };
+            } else {
+                Expr::Cmp {
+                    op: operator,
+                    left: Box::new(value),
+                    right: Box::new(Expr::Const(Const::Int(0))),
+                    reference: false,
+                }
+            });
+        }
+        159..=166 => {
+            let right = pop(stack);
+            let left = pop(stack);
+            let operator = match op {
+                159 | 165 => CmpOp::Eq,
+                160 | 166 => CmpOp::Ne,
+                161 => CmpOp::Lt,
+                162 => CmpOp::Ge,
+                163 => CmpOp::Gt,
+                _ => CmpOp::Le,
+            };
+            cond = Some(Expr::Cmp {
+                op: operator,
+                left: Box::new(left),
+                right: Box::new(right),
+                reference: op >= 165,
+            });
+        }
+        167 | 200 => {}
+        168 | 169 | 201 => {
+            emitted.push(Stmt::Nop);
+        }
+        170 | 171 => {
+            key = Some(pop(stack));
+        }
+        172..=176 => {
+            let value = pop(stack);
+            emitted.push(Stmt::Return(Some(value)));
+        }
+        177 => emitted.push(Stmt::Return(None)),
+        178 | 180 => {
+            let (owner, name, desc) = class.constant_pool.member_ref(index).unwrap_or_default();
+            let receiver = if op == 180 {
+                Some(Box::new(pop(stack)))
+            } else {
+                None
+            };
+            stack.push(Expr::Field {
+                owner,
+                name,
+                desc,
+                is_static: op == 178,
+                receiver,
+            });
+        }
+        179 | 181 => {
+            let value = pop(stack);
+            let (owner, name, desc) = class.constant_pool.member_ref(index).unwrap_or_default();
+            let receiver = if op == 181 {
+                Some(Box::new(pop(stack)))
+            } else {
+                None
+            };
+            let target = AssignTarget::Field {
+                owner,
+                name,
+                desc,
+                is_static: op == 179,
+                receiver,
+            };
+            emitted.push(Stmt::Assign { target, value });
+        }
+        182..=186 => {
+            let (owner, name, desc, bootstrap) = if op == 186 {
+                let (bootstrap, dyn_name, dyn_desc) = class
+                    .constant_pool
+                    .invoke_dynamic(index)
+                    .unwrap_or((0, "<indy>".into(), "()V".into()));
+                ("<indy>".to_string(), dyn_name, dyn_desc, Some(bootstrap))
+            } else {
+                let (owner, name, desc) = class.constant_pool.member_ref(index).unwrap_or_default();
+                (owner, name, desc, None)
+            };
+            let (parameters, has_return) = method_signature_parts(&desc);
+            let mut args = Vec::new();
+            for _ in parameters {
+                args.push(pop(stack));
+            }
+            args.reverse();
+            let is_static = op == 184 || op == 186;
+            let receiver = if is_static { None } else { Some(pop(stack)) };
 
-                let expression = if let Some(bootstrap) = bootstrap {
-                    concat_expression(class, bootstrap, args.clone())
-                        .or_else(|| lambda_expression(class, bootstrap, &desc, args.clone()))
-                        .unwrap_or_else(|| Expr::Invoke {
-                            owner: owner.clone(),
-                            name: name.clone(),
-                            desc: desc.clone(),
-                            args: args.clone(),
-                            is_static,
-                            receiver: receiver.clone().map(Box::new),
-                        })
-                } else {
-                    Expr::Invoke {
+            let expression = if let Some(bootstrap) = bootstrap {
+                concat_expression(class, bootstrap, args.clone())
+                    .or_else(|| lambda_expression(class, bootstrap, &desc, args.clone()))
+                    .unwrap_or_else(|| Expr::Invoke {
                         owner: owner.clone(),
                         name: name.clone(),
                         desc: desc.clone(),
                         args: args.clone(),
                         is_static,
                         receiver: receiver.clone().map(Box::new),
-                    }
-                };
+                    })
+            } else {
+                Expr::Invoke {
+                    owner: owner.clone(),
+                    name: name.clone(),
+                    desc: desc.clone(),
+                    args: args.clone(),
+                    is_static,
+                    receiver: receiver.clone().map(Box::new),
+                }
+            };
 
-                let implicit_constructor_call = op == 183
-                    && name == "<init>"
-                    && args.is_empty()
-                    && matches!(receiver, Some(Expr::Local(0)))
-                    && owner != class.this_class;
+            let implicit_constructor_call = op == 183
+                && name == "<init>"
+                && args.is_empty()
+                && matches!(receiver, Some(Expr::Local(0)))
+                && owner != class.this_class;
 
-                // `new X; dup; ...; invokespecial <init>` collapses into one New expression.
-                let mut consumed = false;
-                if op == 183 && name == "<init>" {
-                    if let Some(Expr::New { ty, .. }) = receiver {
-                        if let Some(top) = stack.last_mut() {
-                            if matches!(top, Expr::New { .. }) {
-                                *top = Expr::New { ty, args };
-                                consumed = true;
-                            }
+            // `new X; dup; ...; invokespecial <init>` collapses into one New expression.
+            let mut consumed = false;
+            if op == 183 && name == "<init>" {
+                if let Some(Expr::New { ty, .. }) = receiver {
+                    if let Some(top) = stack.last_mut() {
+                        if matches!(top, Expr::New { .. }) {
+                            *top = Expr::New { ty, desc, args };
+                            consumed = true;
                         }
                     }
                 }
+            }
 
-                // A no-arg `super()` call is implicit in Java source. Keep
-                // constructor chains and super calls with arguments as real
-                // statements so constructors are not accidentally dropped.
-                if !consumed && !implicit_constructor_call {
-                    if has_return {
-                        // A returned value is used as an expression. If bytecode drops
-                        // it with `pop`, that instruction emits the statement instead.
-                        stack.push(expression);
-                    } else if !matches!(expression, Expr::Bin(..) | Expr::Const(_)) {
-                        emitted.push(Stmt::Expression(expression));
-                    }
+            // A no-arg `super()` call is implicit in Java source. Keep
+            // constructor chains and super calls with arguments as real
+            // statements so constructors are not accidentally dropped.
+            if !consumed && !implicit_constructor_call {
+                if has_return {
+                    // A returned value is used as an expression. If bytecode drops
+                    // it with `pop`, that instruction emits the statement instead.
+                    stack.push(expression);
+                } else if !matches!(expression, Expr::Bin(..) | Expr::Const(_)) {
+                    emitted.push(Stmt::Expression(expression));
                 }
             }
-            187 => stack.push(Expr::New {
-                ty: class.constant_pool.class_name(index).unwrap_or_default(),
-                args: Vec::new(),
-            }),
-            188 => {
-                let count = pop(&mut stack);
-                stack.push(Expr::NewArray {
-                    ty: primitive_array_type(index as i64).to_string(),
-                    dimensions: vec![count],
-                });
-            }
-            189 | 197 => {
-                let dimensions_count = if op == 197 {
-                    insn.operands.get(1).copied().unwrap_or(1) as usize
-                } else {
-                    1
-                };
-                let mut dimensions = Vec::new();
-                for _ in 0..dimensions_count {
-                    dimensions.push(pop(&mut stack));
-                }
-                dimensions.reverse();
-                stack.push(Expr::NewArray {
-                    ty: class.constant_pool.class_name(index).unwrap_or_default(),
-                    dimensions,
-                });
-            }
-            190 => {
-                let array = pop(&mut stack);
-                stack.push(Expr::ArrayLength(Box::new(array)));
-            }
-            191 => {
-                let value = pop(&mut stack);
-                emitted.push(Stmt::Throw(value));
-            }
-            192 => {
-                let value = pop(&mut stack);
-                stack.push(Expr::Cast {
-                    expr: Box::new(value),
-                    ty: class.constant_pool.class_name(index).unwrap_or_default(),
-                });
-            }
-            193 => {
-                let value = pop(&mut stack);
-                stack.push(Expr::InstanceOf {
-                    expr: Box::new(value),
-                    ty: class.constant_pool.class_name(index).unwrap_or_default(),
-                });
-            }
-            194 | 195 => {
-                let value = pop(&mut stack);
-                emitted.push(if op == 194 {
-                    Stmt::MonitorEnter(value)
-                } else {
-                    Stmt::MonitorExit(value)
-                });
-            }
-            196 => {}
-            198 => {
-                let value = pop(&mut stack);
-                cond = Some(Expr::Cmp {
-                    op: CmpOp::Eq,
-                    left: Box::new(value),
-                    right: Box::new(Expr::Const(Const::Null)),
-                    reference: true,
-                });
-            }
-            199 => {
-                let value = pop(&mut stack);
-                cond = Some(Expr::Cmp {
-                    op: CmpOp::Ne,
-                    left: Box::new(value),
-                    right: Box::new(Expr::Const(Const::Null)),
-                    reference: true,
-                });
-            }
-            _ => {}
         }
+        187 => stack.push(Expr::New {
+            ty: class.constant_pool.class_name(index).unwrap_or_default(),
+            desc: String::new(),
+            args: Vec::new(),
+        }),
+        188 => {
+            let count = pop(stack);
+            stack.push(Expr::NewArray {
+                ty: primitive_array_type(index as i64).to_string(),
+                dimensions: vec![count],
+            });
+        }
+        189 | 197 => {
+            let dimensions_count = if op == 197 {
+                insn.operands.get(1).copied().unwrap_or(1) as usize
+            } else {
+                1
+            };
+            let mut dimensions = Vec::new();
+            for _ in 0..dimensions_count {
+                dimensions.push(pop(stack));
+            }
+            dimensions.reverse();
+            stack.push(Expr::NewArray {
+                ty: class.constant_pool.class_name(index).unwrap_or_default(),
+                dimensions,
+            });
+        }
+        190 => {
+            let array = pop(stack);
+            stack.push(Expr::ArrayLength(Box::new(array)));
+        }
+        191 => {
+            let value = pop(stack);
+            emitted.push(Stmt::Throw(value));
+        }
+        192 => {
+            let value = pop(stack);
+            stack.push(Expr::Cast {
+                expr: Box::new(value),
+                ty: class.constant_pool.class_name(index).unwrap_or_default(),
+            });
+        }
+        193 => {
+            let value = pop(stack);
+            stack.push(Expr::InstanceOf {
+                expr: Box::new(value),
+                ty: class.constant_pool.class_name(index).unwrap_or_default(),
+            });
+        }
+        194 | 195 => {
+            let value = pop(stack);
+            emitted.push(if op == 194 {
+                Stmt::MonitorEnter(value)
+            } else {
+                Stmt::MonitorExit(value)
+            });
+        }
+        196 => {}
+        198 => {
+            let value = pop(stack);
+            cond = Some(Expr::Cmp {
+                op: CmpOp::Eq,
+                left: Box::new(value),
+                right: Box::new(Expr::Const(Const::Null)),
+                reference: true,
+            });
+        }
+        199 => {
+            let value = pop(stack);
+            cond = Some(Expr::Cmp {
+                op: CmpOp::Ne,
+                left: Box::new(value),
+                right: Box::new(Expr::Const(Const::Null)),
+                reference: true,
+            });
+        }
+        _ => {}
+    }
 
-        steps.push(Step {
-            insn: insn.clone(),
+    (emitted, cond, key)
+}
+
+fn effective_op(insn: &Insn) -> u8 {
+    if insn.op == 196 {
+        insn.operands.first().copied().unwrap_or(0) as u8
+    } else {
+        insn.op
+    }
+}
+
+fn successors(insns: &[Insn], index: usize, method: &MethodInfo) -> Vec<usize> {
+    let insn = &insns[index];
+    let op = effective_op(insn);
+    let mut result = Vec::new();
+    fn push_target(insns: &[Insn], result: &mut Vec<usize>, target: Option<u16>) {
+        if let Some(target) = target {
+            if let Some(target_index) = insns
+                .iter()
+                .position(|candidate| candidate.offset == target)
+            {
+                if !result.contains(&target_index) {
+                    result.push(target_index);
+                }
+            }
+        }
+    }
+
+    if (172..=177).contains(&op) || op == 191 {
+        return result;
+    }
+    if op == 167 || op == 200 {
+        push_target(insns, &mut result, insn.target);
+    } else if op == 170 || op == 171 {
+        for (_, target) in &insn.switch_cases {
+            push_target(insns, &mut result, Some(*target));
+        }
+        push_target(insns, &mut result, insn.switch_default);
+    } else if (153..=168).contains(&op) || matches!(op, 198 | 199) {
+        push_target(insns, &mut result, insn.target);
+        if index + 1 < insns.len() {
+            result.push(index + 1);
+        }
+    } else if index + 1 < insns.len() {
+        result.push(index + 1);
+    }
+
+    if let Some(code) = &method.code {
+        for handler in &code.exception_table {
+            if insn.offset >= handler.start_pc && insn.offset < handler.end_pc {
+                push_target(insns, &mut result, Some(handler.handler_pc));
+            }
+        }
+    }
+    result
+}
+
+fn simple_diamond(
+    insns: &[Insn],
+    steps: &[Option<Step>],
+    join_index: usize,
+) -> Option<(Expr, usize, usize)> {
+    let join_offset = insns.get(join_index)?.offset;
+    for branch_index in (0..join_index).rev() {
+        let branch = &insns[branch_index];
+        let op = effective_op(branch);
+        if !((153..=168).contains(&op) || matches!(op, 198 | 199)) {
+            continue;
+        }
+        let true_start = branch.target?;
+        if true_start <= branch.offset || true_start >= join_offset {
+            continue;
+        }
+        let false_start = insns.get(branch_index + 1)?.offset;
+        if false_start >= true_start {
+            continue;
+        }
+        let condition = steps.get(branch_index)?.as_ref()?.cond.clone()?;
+        return Some((condition, branch_index, true_start as usize));
+    }
+    None
+}
+
+fn merge_values(
+    existing: &Expr,
+    incoming: &Expr,
+    incoming_predecessor: usize,
+    insns: &[Insn],
+    steps: &[Option<Step>],
+    join_index: usize,
+) -> Expr {
+    if existing == incoming {
+        return existing.clone();
+    }
+    let join_offset = insns[join_index].offset;
+    if let Some((condition, _, true_start)) = simple_diamond(insns, steps, join_index) {
+        let predecessor_offset = insns[incoming_predecessor].offset;
+        let incoming_is_true = predecessor_offset as usize >= true_start;
+        let (when_true, when_false) = if incoming_is_true {
+            (incoming.clone(), existing.clone())
+        } else {
+            (existing.clone(), incoming.clone())
+        };
+        return Expr::Ternary {
+            condition: Box::new(condition),
+            then: Box::new(when_true),
+            otherwise: Box::new(when_false),
+        };
+    }
+    let _ = join_offset;
+    existing.clone()
+}
+
+fn join_state(
+    existing: Option<&Vec<Expr>>,
+    incoming: &Vec<Expr>,
+    incoming_predecessor: usize,
+    insns: &[Insn],
+    steps: &[Option<Step>],
+    join_index: usize,
+) -> Vec<Expr> {
+    let Some(existing) = existing else {
+        return incoming.clone();
+    };
+    if existing == incoming {
+        return existing.clone();
+    }
+    if existing.len() != incoming.len() {
+        return if existing.len() >= incoming.len() {
+            existing.clone()
+        } else {
+            incoming.clone()
+        };
+    }
+    existing
+        .iter()
+        .zip(incoming)
+        .map(|(old, new)| merge_values(old, new, incoming_predecessor, insns, steps, join_index))
+        .collect()
+}
+
+pub fn lower(class: &ClassFile, method: &MethodInfo, insns: &[Insn]) -> Vec<Step> {
+    let _ = method.access & STATIC;
+    if insns.is_empty() {
+        return Vec::new();
+    }
+
+    let edges: Vec<Vec<usize>> = (0..insns.len())
+        .map(|index| successors(insns, index, method))
+        .collect();
+    let predecessors: Vec<Vec<usize>> = {
+        let mut result = vec![Vec::new(); insns.len()];
+        for (index, targets) in edges.iter().enumerate() {
+            for target in targets {
+                result[*target].push(index);
+            }
+        }
+        result
+    };
+
+    let mut states: Vec<Option<Vec<Expr>>> = vec![None; insns.len()];
+    let mut steps: Vec<Option<Step>> = vec![None; insns.len()];
+    let mut revisions = vec![0usize; insns.len()];
+    states[0] = Some(Vec::new());
+    let mut worklist = vec![0usize];
+    let mut queued = vec![true];
+    queued.resize(insns.len(), false);
+    queued[0] = true;
+
+    while let Some(index) = worklist.pop() {
+        queued[index] = false;
+        if revisions[index] >= 8 {
+            continue;
+        }
+        revisions[index] += 1;
+        let Some(mut stack) = states[index].clone() else {
+            continue;
+        };
+        let (emitted, cond, key) = transfer(class, method, &insns[index], &mut stack);
+        steps[index] = Some(Step {
+            insn: insns[index].clone(),
             cond,
             emitted,
             key,
             stack_after: stack.clone(),
         });
+
+        for successor in &edges[index] {
+            let successor = *successor;
+            let joined = join_state(
+                states[successor].as_ref(),
+                &stack,
+                index,
+                insns,
+                &steps,
+                successor,
+            );
+            if states[successor].as_ref() != Some(&joined) {
+                states[successor] = Some(joined);
+                if !queued[successor] {
+                    queued[successor] = true;
+                    worklist.push(successor);
+                }
+            }
+        }
+        let _ = &predecessors;
     }
 
-    steps
+    steps.into_iter().flatten().collect()
 }

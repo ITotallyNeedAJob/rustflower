@@ -88,6 +88,7 @@ pub enum Expr {
     },
     New {
         ty: String,
+        desc: String,
         args: Vec<Expr>,
     },
     NewArray {
