@@ -76,7 +76,7 @@ fn print_class_with(
                 Some((outer, inner)) if !inner.is_empty() && inner.bytes().all(|byte| byte.is_ascii_digit()) => {
                     format!("{}Anonymous{}", outer.replace('$', ""), inner)
                 }
-                _ => tail.to_string(),
+                _ => tail.rsplit('$').next().unwrap_or(tail).to_string(),
             }
         },
         locals: HashMap::new(),
