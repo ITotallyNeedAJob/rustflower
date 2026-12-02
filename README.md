@@ -12,10 +12,8 @@ casts stay raw/unchecked), compiler-generated iterator temporaries are kept as
 local variables, and `try`/`catch`/`finally` reconstruction and the clean CLI
 policy are still to come.
 
-`testapp/` is a Gradle 9 / Java 21 project whose classes are rich in generic
-metadata. Its `poison` task writes deliberately corrupted copies into
-`build/poisoned`, and `smokePoisoned` confirms those classes still run — the JVM
-ignores `Signature`, so repair cannot change runtime semantics.
+is it vibecoded:Yes
+why?:because im not a rust developer and im mostly tired of vineflower taking insanely long on large project
 
 ## Goals
 
@@ -51,7 +49,7 @@ cargo build --workspace
 
 ## License
 
-Apache License 2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
+Apache License 2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).(i wanted to use GNU GPL 3.0 but ig i cant
 
 ## Contributing
 
