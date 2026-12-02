@@ -304,6 +304,9 @@ pub fn lower(class: &ClassFile, method: &MethodInfo, insns: &[Insn]) -> Vec<Step
         });
         if exception_handler_start {
             stack.clear();
+            if (54..=78).contains(&op) {
+                stack.push(Expr::Local(local_index(insn)));
+            }
         }
 
         match op {
@@ -332,12 +335,10 @@ pub fn lower(class: &ClassFile, method: &MethodInfo, insns: &[Insn]) -> Vec<Step
             }
             54..=78 => {
                 let value = pop(&mut stack);
-                if !exception_handler_start {
-                    emitted.push(Stmt::Assign {
-                        target: AssignTarget::Local(local_index(insn)),
-                        value,
-                    });
-                }
+                emitted.push(Stmt::Assign {
+                    target: AssignTarget::Local(local_index(insn)),
+                    value,
+                });
             }
             79..=86 => {
                 let value = pop(&mut stack);
