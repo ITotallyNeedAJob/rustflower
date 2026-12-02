@@ -19,8 +19,9 @@ import sys
 import tempfile
 import zipfile
 
-JAVAC = os.environ.get("JAVAC", "/home/user/tools/jdk-21.0.13.1+2/bin/javac")
-JAVA = os.environ.get("JAVA", "/home/user/tools/jdk-21.0.13.1+2/bin/java")
+JAVA_HOME = os.environ.get("JAVA_HOME", "/opt/rf/tools/jdk-21.0.13.1+2")
+JAVAC = os.environ.get("JAVAC", os.path.join(JAVA_HOME, "bin", "javac"))
+JAVA = os.environ.get("JAVA", os.path.join(JAVA_HOME, "bin", "java"))
 RUSTFLOWER = os.environ.get(
     "RUSTFLOWER", "/home/user/rustflower/target/release/rustflower"
 )
