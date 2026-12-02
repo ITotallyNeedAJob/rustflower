@@ -1205,7 +1205,7 @@ impl Printer<'_> {
                                 BinOp::Div => "/=",
                                 BinOp::Rem => "%=",
                                 BinOp::And => "&=",
-                                BinOp::Or => "|=",
+                                BinOp::Or | BinOp::CondOr => "|=",
                                 BinOp::Xor => "^=",
                                 BinOp::Shl => "<<=",
                                 BinOp::Shr | BinOp::UShr => ">>=",
@@ -1598,6 +1598,7 @@ impl Printer<'_> {
                     BinOp::And => 7,
                     BinOp::Xor => 6,
                     BinOp::Or => 5,
+                    BinOp::CondOr => 4,
                     _ => 12,
                 };
                 let symbol = match operator {
@@ -1611,6 +1612,7 @@ impl Printer<'_> {
                     BinOp::UShr => ">>>",
                     BinOp::And => "&",
                     BinOp::Or => "|",
+                    BinOp::CondOr => "||",
                     BinOp::Xor => "^",
                 };
                 let left = self.expr(left, precedence, false);

@@ -24,6 +24,8 @@ pub enum BinOp {
     UShr,
     And,
     Or,
+    /// Short-circuit `||`, reconstructed from a branch diamond.
+    CondOr,
     Xor,
 }
 
