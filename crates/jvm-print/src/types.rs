@@ -12,6 +12,16 @@ pub struct Imports {
     names: BTreeMap<String, String>,
 }
 
+
+fn anonymous_source_name(outer: &str, inner: &str) -> Option<String> {
+    if !inner.is_empty() && inner.bytes().all(|byte| byte.is_ascii_digit()) {
+        let outer = outer.replace('$', "");
+        Some(format!("{outer}Anonymous{inner}"))
+    } else {
+        None
+    }
+}
+
 impl Imports {
     pub fn new(current_package: &str) -> Self {
         Self {
@@ -22,6 +32,19 @@ impl Imports {
 
     pub fn simple(&mut self, internal: &str) -> String {
         let internal = internal.replace('.', "/");
+        if internal.starts_with('[') {
+            let dimensions = internal.bytes().take_while(|byte| *byte == b'[').count();
+            let element = &internal[dimensions..];
+            let base = if let Some(object) = element
+                .strip_prefix('L')
+                .and_then(|value| value.strip_suffix(';'))
+            {
+                self.simple(object)
+            } else {
+                primitive(element.as_bytes().first().copied().unwrap_or(b'V'))
+            };
+            return format!("{}{}", base, "[]".repeat(dimensions));
+        }
         if internal.starts_with("java/lang/") {
             return internal.rsplit('/').next().unwrap_or(&internal).to_string();
         }
@@ -32,6 +55,13 @@ impl Imports {
         };
 
         if let Some((outer, inner)) = tail.rsplit_once('$') {
+            if let Some(anonymous) = anonymous_source_name(outer, inner) {
+                if package != self.current_package && !package.is_empty() {
+                    let source_name = format!("{}.{}", package.replace('/', "."), anonymous);
+                    self.names.entry(source_name).or_insert_with(|| anonymous.clone());
+                }
+                return anonymous;
+            }
             let outer_internal = if package.is_empty() {
                 outer.to_string()
             } else {
@@ -42,7 +72,9 @@ impl Imports {
                 return format!("{outer_simple}.{inner}");
             }
             let dotted = internal.replace('/', ".");
-            self.names.entry(dotted).or_insert_with(|| inner.to_string());
+            self.names
+                .entry(dotted)
+                .or_insert_with(|| inner.to_string());
             return inner.to_string();
         }
 
@@ -57,7 +89,10 @@ impl Imports {
     pub fn lines(&self) -> Vec<String> {
         // Nested classes are stored with their binary `$` name; imports use
         // source-level dots (`java.util.Map.Entry`).
-        self.names.keys().map(|name| name.replace('$', ".")).collect()
+        self.names
+            .keys()
+            .map(|name| name.replace('$', "."))
+            .collect()
     }
 }
 
@@ -191,7 +226,10 @@ pub fn render_signature_from_class_type(
 ) -> String {
     let base = imports.simple(&class.name);
     let segment = class.segments.last().expect("class type has a segment");
-    format!("{base}{}", render_arguments(&segment.type_arguments, imports))
+    format!(
+        "{base}{}",
+        render_arguments(&segment.type_arguments, imports)
+    )
 }
 
 pub fn render_method_parameter_types(

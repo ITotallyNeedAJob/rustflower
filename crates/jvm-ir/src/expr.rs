@@ -94,6 +94,10 @@ pub enum Expr {
         ty: String,
         dimensions: Vec<Expr>,
     },
+    ArrayInitializer {
+        ty: String,
+        values: Vec<Expr>,
+    },
     Invoke {
         owner: String,
         name: String,
@@ -101,6 +105,14 @@ pub enum Expr {
         args: Vec<Expr>,
         is_static: bool,
         receiver: Option<Box<Expr>>,
+    },
+    Lambda {
+        owner: String,
+        name: String,
+        desc: String,
+        sam_desc: String,
+        kind: u8,
+        captures: Vec<Expr>,
     },
     Ternary {
         condition: Box<Expr>,
@@ -130,14 +142,8 @@ pub enum AssignTarget {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Stmt {
     Expression(Expr),
-    Assign {
-        target: AssignTarget,
-        value: Expr,
-    },
-    Increment {
-        local: u16,
-        delta: i32,
-    },
+    Assign { target: AssignTarget, value: Expr },
+    Increment { local: u16, delta: i32 },
     Return(Option<Expr>),
     Throw(Expr),
     MonitorEnter(Expr),

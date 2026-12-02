@@ -46,39 +46,40 @@ pub fn parse(reader: &mut Reader<'_>) -> Result<ConstantPool> {
 
     while entries.len() < count {
         let tag = reader.u1()?;
-        let entry = match tag {
+        let (entry, wide) = match tag {
             1 => {
                 let length = reader.u2()? as usize;
                 let bytes = reader.take(length)?;
-                CpEntry::Utf8(decode_mutf8(bytes)?)
+                (CpEntry::Utf8(decode_mutf8(bytes)?), false)
             }
-            3 => CpEntry::Integer(reader.u4()? as i32),
-            4 => CpEntry::Float(f32::from_bits(reader.u4()?)),
+            3 => (CpEntry::Integer(reader.u4()? as i32), false),
+            4 => (CpEntry::Float(f32::from_bits(reader.u4()?)), false),
             5 => {
                 let value = i64::from_be_bytes(reader.take(8)?.try_into().unwrap());
-                entries.push(Some(CpEntry::Placeholder));
-                CpEntry::Long(value)
+                (CpEntry::Long(value), true)
             }
             6 => {
                 let value = f64::from_bits(u64::from_be_bytes(reader.take(8)?.try_into().unwrap()));
-                entries.push(Some(CpEntry::Placeholder));
-                CpEntry::Double(value)
+                (CpEntry::Double(value), true)
             }
-            7 => CpEntry::Class(reader.u2()?),
-            8 => CpEntry::String(reader.u2()?),
-            9 => CpEntry::Fieldref(reader.u2()?, reader.u2()?),
-            10 => CpEntry::Methodref(reader.u2()?, reader.u2()?),
-            11 => CpEntry::InterfaceMethodref(reader.u2()?, reader.u2()?),
-            12 => CpEntry::NameAndType(reader.u2()?, reader.u2()?),
-            15 => CpEntry::MethodHandle(reader.u1()?, reader.u2()?),
-            16 => CpEntry::MethodType(reader.u2()?),
-            17 => CpEntry::Dynamic(reader.u2()?, reader.u2()?),
-            18 => CpEntry::InvokeDynamic(reader.u2()?, reader.u2()?),
-            19 => CpEntry::Module(reader.u2()?),
-            20 => CpEntry::Package(reader.u2()?),
+            7 => (CpEntry::Class(reader.u2()?), false),
+            8 => (CpEntry::String(reader.u2()?), false),
+            9 => (CpEntry::Fieldref(reader.u2()?, reader.u2()?), false),
+            10 => (CpEntry::Methodref(reader.u2()?, reader.u2()?), false),
+            11 => (CpEntry::InterfaceMethodref(reader.u2()?, reader.u2()?), false),
+            12 => (CpEntry::NameAndType(reader.u2()?, reader.u2()?), false),
+            15 => (CpEntry::MethodHandle(reader.u1()?, reader.u2()?), false),
+            16 => (CpEntry::MethodType(reader.u2()?), false),
+            17 => (CpEntry::Dynamic(reader.u2()?, reader.u2()?), false),
+            18 => (CpEntry::InvokeDynamic(reader.u2()?, reader.u2()?), false),
+            19 => (CpEntry::Module(reader.u2()?), false),
+            20 => (CpEntry::Package(reader.u2()?), false),
             _ => return Err(DecodeError::InvalidTag(tag, entries.len() as u16)),
         };
         entries.push(Some(entry));
+        if wide {
+            entries.push(Some(CpEntry::Placeholder));
+        }
     }
 
     Ok(ConstantPool { entries })

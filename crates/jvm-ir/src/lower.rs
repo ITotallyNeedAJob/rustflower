@@ -177,9 +177,14 @@ fn literal(class: &ClassFile, index: u16) -> Expr {
     Expr::Raw(format!("<ldc {index}>"))
 }
 
-fn concat_expression(class: &ClassFile, bootstrap_index: u16, arguments: Vec<Expr>) -> Option<Expr> {
+fn concat_expression(
+    class: &ClassFile,
+    bootstrap_index: u16,
+    arguments: Vec<Expr>,
+) -> Option<Expr> {
     let bootstrap = class.bootstrap_methods.get(bootstrap_index as usize)?;
-    let CpEntry::MethodHandle(_, reference) = class.constant_pool.get(bootstrap.method_ref).ok()? else {
+    let CpEntry::MethodHandle(_, reference) = class.constant_pool.get(bootstrap.method_ref).ok()?
+    else {
         return None;
     };
     let (_, name, _) = class.constant_pool.member_ref(*reference).ok()?;
@@ -197,7 +202,10 @@ fn concat_expression(class: &ClassFile, bootstrap_index: u16, arguments: Vec<Exp
     let mut pieces: Vec<Expr> = Vec::new();
     let mut literal = String::new();
     let mut argument_index = 0usize;
-    let chars: Vec<char> = recipe.unwrap_or_else(|| "\u{1}".repeat(arguments.len())).chars().collect();
+    let chars: Vec<char> = recipe
+        .unwrap_or_else(|| "\u{1}".repeat(arguments.len()))
+        .chars()
+        .collect();
     for c in chars {
         match c {
             '\u{1}' => {
@@ -236,6 +244,40 @@ fn concat_expression(class: &ClassFile, bootstrap_index: u16, arguments: Vec<Exp
     Some(result)
 }
 
+fn lambda_expression(class: &ClassFile, bootstrap_index: u16, sam_desc: &str, captures: Vec<Expr>) -> Option<Expr> {
+    let bootstrap = class.bootstrap_methods.get(bootstrap_index as usize)?;
+    let CpEntry::MethodHandle(_, reference) = class.constant_pool.get(bootstrap.method_ref).ok()?
+    else {
+        return None;
+    };
+    let (owner, name, _) = class.constant_pool.member_ref(*reference).ok()?;
+    if owner != "java/lang/invoke/LambdaMetafactory" || name != "metafactory" {
+        return None;
+    }
+
+    // LambdaMetafactory arguments are: erased SAM type, implementation handle,
+    // instantiated SAM type. Only direct static implementation methods are
+    // represented here; instance methods and method references need extra
+    // receiver adaptation.
+    let implementation = bootstrap.arguments.get(1)?;
+    let CpEntry::MethodHandle(kind, reference) = class.constant_pool.get(*implementation).ok()?
+    else {
+        return None;
+    };
+    if !(5..=9).contains(kind) {
+        return None;
+    }
+    let (owner, name, desc) = class.constant_pool.member_ref(*reference).ok()?;
+    Some(Expr::Lambda {
+        owner,
+        name,
+        desc,
+        sam_desc: sam_desc.to_string(),
+        kind: *kind,
+        captures,
+    })
+}
+
 fn pop(stack: &mut Vec<Expr>) -> Expr {
     stack.pop().unwrap_or(Expr::Raw("<stack-underflow>".into()))
 }
@@ -255,6 +297,17 @@ pub fn lower(class: &ClassFile, method: &MethodInfo, insns: &[Insn]) -> Vec<Step
         let mut emitted = Vec::new();
         let mut cond = None;
         let mut key = None;
+        let exception_handler_start = method.code.as_ref().is_some_and(|code| {
+            code.exception_table
+                .iter()
+                .any(|handler| handler.handler_pc == insn.offset)
+        });
+        if exception_handler_start {
+            stack.clear();
+            if (54..=78).contains(&op) {
+                stack.push(Expr::Local(local_index(insn)));
+            }
+        }
 
         match op {
             0 => {}
@@ -522,14 +575,16 @@ pub fn lower(class: &ClassFile, method: &MethodInfo, insns: &[Insn]) -> Vec<Step
                 };
 
                 let expression = if let Some(bootstrap) = bootstrap {
-                    concat_expression(class, bootstrap, args.clone()).unwrap_or_else(|| Expr::Invoke {
-                        owner: owner.clone(),
-                        name: name.clone(),
-                        desc: desc.clone(),
-                        args: args.clone(),
-                        is_static,
-                        receiver: receiver.clone().map(Box::new),
-                    })
+                    concat_expression(class, bootstrap, args.clone())
+                        .or_else(|| lambda_expression(class, bootstrap, &desc, args.clone()))
+                        .unwrap_or_else(|| Expr::Invoke {
+                            owner: owner.clone(),
+                            name: name.clone(),
+                            desc: desc.clone(),
+                            args: args.clone(),
+                            is_static,
+                            receiver: receiver.clone().map(Box::new),
+                        })
                 } else {
                     Expr::Invoke {
                         owner: owner.clone(),
@@ -540,6 +595,12 @@ pub fn lower(class: &ClassFile, method: &MethodInfo, insns: &[Insn]) -> Vec<Step
                         receiver: receiver.clone().map(Box::new),
                     }
                 };
+
+                let implicit_constructor_call = op == 183
+                    && name == "<init>"
+                    && args.is_empty()
+                    && matches!(receiver, Some(Expr::Local(0)))
+                    && owner != class.this_class;
 
                 // `new X; dup; ...; invokespecial <init>` collapses into one New expression.
                 let mut consumed = false;
@@ -554,8 +615,9 @@ pub fn lower(class: &ClassFile, method: &MethodInfo, insns: &[Insn]) -> Vec<Step
                     }
                 }
 
-                // `super()`/`this()` are implicit in Java source.
-                let implicit_constructor_call = op == 183 && name == "<init>";
+                // A no-arg `super()` call is implicit in Java source. Keep
+                // constructor chains and super calls with arguments as real
+                // statements so constructors are not accidentally dropped.
                 if !consumed && !implicit_constructor_call {
                     if has_return {
                         // A returned value is used as an expression. If bytecode drops
